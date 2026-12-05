@@ -646,6 +646,13 @@ async function preselectRequestedIfc() {
   url.searchParams.delete('model_key'); url.searchParams.delete('ifc_global_id');
   window.history.replaceState({}, '', url);
 }
+function openRequestedChangeReview() {
+  const url = new URL(window.location.href);
+  if (url.searchParams.get('view') !== 'change-review') return;
+  document.getElementById('change-review-view').click();
+  url.searchParams.delete('view');
+  window.history.replaceState({}, '', url);
+}
 async function start() {
   try { const result = await getRooms(); configureRooms(result.rooms); roomConfigurationStatus = 'ready'; } catch { roomConfigurationStatus = 'unavailable'; }
   render();
@@ -660,6 +667,7 @@ async function start() {
   await Promise.all([ifcRequest, inventoryRequest]);
   await preselectRequestedAsset();
   await preselectRequestedIfc();
+  openRequestedChangeReview();
   render();
   return;
   try { const { manifest, indexes } = await loadIfcIndexes(); state.indexes = indexes; const mappingModels = manifest.models.filter(model => model.key !== 'building'); for (const model of mappingModels) els.model.add(new Option(model.name || model.key, model.key)); els['index-state'].textContent = `${mappingModels.length} mapping models · Indexed ${formatIndexedAt(manifest.generatedAt)}`; }
