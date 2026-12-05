@@ -5,7 +5,7 @@ import './shared-components.css';
 import * as THREE from 'three';
 import { createIfcViewer } from './viewer.js';
 import { setupModelPicker } from './model-picker.js';
-import { downloadMappedAssetsCsv, getAssets, getCollections, getMappings, MAPPING_INVALIDATION_KEY, IFC_REFRESH_KEY } from './api.js';
+import { downloadMappedAssetsCsv, getAssets, getCollections, getMappings, getPendingVerification, MAPPING_INVALIDATION_KEY, IFC_REFRESH_KEY } from './api.js';
 import { isNonGeometricIfcDefinition, loadIfcIndexes } from './ifc-index.js';
 import { mappingsForSelection } from './mapping-selection.js';
 import { assetHasKnownCollection, assetMatchesCollectionNode, createCollectionHierarchy } from './collection-hierarchy.js';
@@ -19,9 +19,9 @@ const $ = id => document.getElementById(id);
 let catalog = [];
 const PAGE_SIZE = 20;
 let modelSwitchVersion = 0;
-let mappingTask = null, mappingDirty = false, inventoryTask = null, collectionsTask = null;
+let mappingTask = null, mappingDirty = false, reviewTask = null, inventoryTask = null, collectionsTask = null;
 const modelPicker = makeSearchableSelect($('model-select'), { placeholder: 'Choose a model', searchable: false });
-const state = { viewer: null, activeKey: null, ifcRevision: null, models: new Map(), modelVersions: new Map(), loads: new Map(), ids: new Map(), ifcElements: new Map(), assets: [], collections: [], hierarchy: null, mappings: [], mappingsAvailable: false, assetsLoaded: false, collectionsLoaded: false, assetsLoading: true, assetsError: null, collectionsLoading: true, mappingLoading: true, collectionError: null, mappingError: null, mappingNodeId: null, expandedCollectionIds: new Set(), assetNodeId: null, expandedAssetCollectionIds: new Set(), mappingPage: 0, assetPage: 0, picker: null, selectedIfc: null, selectionVersion: 0, suppressViewerSelection: false };
+const state = { viewer: null, activeKey: null, ifcRevision: null, models: new Map(), modelVersions: new Map(), loads: new Map(), ids: new Map(), ifcElements: new Map(), assets: [], collections: [], hierarchy: null, mappings: [], pendingReviews: [], mappingsAvailable: false, reviewStatusKnown: false, reviewStatusLoading: true, assetsLoaded: false, collectionsLoaded: false, assetsLoading: true, assetsError: null, collectionsLoading: true, mappingLoading: true, collectionError: null, mappingError: null, mappingNodeId: null, expandedCollectionIds: new Set(), assetNodeId: null, expandedAssetCollectionIds: new Set(), mappingPage: 0, assetPage: 0, picker: null, selectedIfc: null, selectionVersion: 0, suppressViewerSelection: false };
 const itemName = asset => asset?.name || 'Unnamed itemit asset';
 const elementName = element => element?.name || element?.globalId || 'Unnamed IFC element';
 const modelName = key => catalog.find(entry => entry.key === key)?.name || key || 'Unknown model';
@@ -31,7 +31,7 @@ const status = value => { const message = $('model-status'); message.textContent
 function initializeAssetInventoryPanel() {
   const pane = $('assets-pane'); pane.querySelector('h2').textContent = 'IFC elements'; pane.querySelector('.pane-help').textContent = 'Select an element in the model to view its IFC properties.';
   $('tab-assets').textContent = 'IFC elements';
-  pane.querySelector('.panel-kicker').textContent = 'Model';
+  pane.querySelector('.panel-kicker').hidden = true;
   for (const element of [ $('asset-count'), $('asset-search'), pane.querySelector('.asset-collection-filter'), $('unmapped-assets'), $('asset-previous').parentElement ]) element.hidden = true;
   if (!$('asset-mapping-warning')) { const warning = document.createElement('p'); warning.id = 'asset-mapping-warning'; warning.className = 'asset-mapping-warning'; warning.setAttribute('role', 'status'); warning.hidden = true; $('asset-selection').after(warning); }
 }
@@ -100,25 +100,64 @@ function selectedIndexedElement() {
 }
 function renderAssetSelection() {
   const container = $('asset-selection'); const selection = state.selectedIfc;
-  if (!selection) { container.hidden = true; container.replaceChildren(); container.removeAttribute('role'); container.removeAttribute('tabindex'); container.removeAttribute('title'); container.onclick = null; container.onkeydown = null; return; }
+  const instruction = $('assets-pane').querySelector('.pane-help');
+  if (!selection) { instruction.hidden = false; container.hidden = true; container.replaceChildren(); container.removeAttribute('role'); container.removeAttribute('tabindex'); container.removeAttribute('title'); container.onclick = null; container.onkeydown = null; return; }
+  instruction.hidden = true;
   const element = selectedIndexedElement();
   const ifcName = elementName(element || { globalId: selection.ifcGlobalId });
   const ifcType = element?.ifcType || 'IFC type unavailable';
-  const ifcDetails = `<span class="selection-ifc"><span class="card-label">Selected IFC element</span><strong>${escapeHtml(ifcName)}</strong><span class="ifc-type">${escapeHtml(ifcType)}</span><span class="ifc-metadata"><span><b>Active model</b>${escapeHtml(modelName(selection.modelKey))}</span><span><b>GlobalId</b><code>${escapeHtml(selection.ifcGlobalId)}</code></span></span></span>`;
+  const ifcDetails = `<span class="selection-ifc"><span class="card-label">Selected element</span><strong>${escapeHtml(ifcName)}</strong><span class="ifc-type">${escapeHtml(ifcType)}</span><span class="ifc-metadata"><span><b>Active model</b>${escapeHtml(modelName(selection.modelKey))}</span><span><b>GlobalId</b><code>${escapeHtml(selection.ifcGlobalId)}</code></span></span></span>`;
   container.hidden = false;
   container.className = 'asset-selection';
   container.innerHTML = ifcDetails;
   appendIfcMonitoredDetails(container, element);
   const additional = renderIfcProperties(element, 'IFC information', null, 'Additional IFC properties');
   if (additional) container.append(additional);
+  appendMappingStatus(container, selection);
   addGlobalIdCopy(container, selection.ifcGlobalId);
   container.removeAttribute('role'); container.removeAttribute('tabindex'); container.removeAttribute('title'); container.onclick = null; container.onkeydown = null;
   return;
 }
 function appendIfcMonitoredDetails(container, element) {
-  const heading = document.createElement('h4'); heading.className = 'inspector-details-heading'; heading.textContent = 'IFC details'; container.append(heading);
   const grid = document.createElement('div'); grid.className = 'inspector-property-grid';
-  for (const [label, value] of [['Description', element?.description], ['Object type', element?.objectType], ['Tag', element?.tag]]) { const row = document.createElement('p'); row.className = `inspector-field${label === 'Description' ? ' property-wide' : ''}`; const term = document.createElement('b'); term.textContent = label; const text = document.createElement('span'); text.textContent = value ?? 'Not provided'; row.append(term, text); grid.append(row); } container.append(grid);
+  for (const [label, value] of [['Description', element?.description], ['Object type', element?.objectType], ['Tag', element?.tag]]) { const row = document.createElement('p'); row.className = `inspector-field${label === 'Description' ? ' property-wide' : ''}`; const term = document.createElement('b'); term.textContent = label; const text = document.createElement('span'); text.textContent = value === null || value === undefined || value === '' ? '—' : value; row.append(term, text); grid.append(row); } container.append(grid);
+}
+function mappingTarget(selection) {
+  if (selection.modelKey !== 'building') return selection;
+  const matches = [...state.ifcElements.entries()].filter(([key, elements]) => key !== 'building' && elements.has(selection.ifcGlobalId));
+  return matches.length === 1 ? { modelKey: matches[0][0], ifcGlobalId: selection.ifcGlobalId } : null;
+}
+function navigateToReview(mapping) {
+  const url = new URL('./asset-mapping.html', window.location.href);
+  url.searchParams.set('model_key', mapping.model_key); url.searchParams.set('ifc_global_id', mapping.ifc_global_id); url.searchParams.set('view', 'change-review');
+  window.location.assign(url);
+}
+function appendMappingStatus(container, selection) {
+  const mapping = mappingsForSelection(state.mappings, selection.modelKey, selection.ifcGlobalId)[0];
+  const statusHeader = document.createElement('div'); statusHeader.className = 'mapping-status-heading';
+  const heading = document.createElement('h4'); heading.className = 'inspector-details-heading'; heading.textContent = 'Mapping status';
+  const badge = document.createElement('span'); statusHeader.append(heading, badge); container.append(statusHeader);
+  const button = document.createElement('button'); button.type = 'button'; button.className = 'mapping-inspector-action';
+  if (state.mappingLoading || state.reviewStatusLoading) {
+    badge.className = 'mapping-neutral-badge'; badge.textContent = 'Checking mapping status'; return;
+  }
+  if (!state.mappingsAvailable || state.mappingError || !state.reviewStatusKnown) {
+    badge.className = 'mapping-neutral-badge'; badge.textContent = 'Mapping status unavailable'; return;
+  }
+  if (!mapping) {
+    const target = mappingTarget(selection);
+    badge.className = 'mapping-neutral-badge'; badge.textContent = 'Unmapped';
+    if (target) {
+      button.textContent = 'Map this element'; button.addEventListener('click', () => navigateToIfcMapping(target)); container.append(button);
+    }
+    return;
+  }
+  const review = state.pendingReviews.find(row => row.model_key === mapping.model_key && row.ifc_global_id === mapping.ifc_global_id);
+  if (review || mapping.verification_health === 'REVIEW_REQUIRED' || (mapping.verification_status && mapping.verification_status !== 'VERIFIED')) {
+    badge.className = 'mapping-neutral-badge'; badge.textContent = 'Review Required'; button.textContent = 'Review mapping'; button.addEventListener('click', () => navigateToReview(mapping)); container.append(button); return;
+  }
+  badge.className = 'mapping-confirmed-badge'; badge.textContent = 'Mapped';
+  button.textContent = 'View mapping'; button.addEventListener('click', () => navigateToIfcMapping({ modelKey: mapping.model_key, ifcGlobalId: mapping.ifc_global_id })); container.append(button);
 }
 function addGlobalIdCopy(container, globalId) {
   const button = document.createElement('button'); button.type = 'button'; button.className = 'mapping-copy-id'; button.textContent = '⧉'; button.setAttribute('aria-label', 'Copy IFC GlobalId'); button.title = 'Copy IFC GlobalId';
@@ -430,7 +469,7 @@ function populateFilters() {
   renderCollectionTree(); renderAssetCollectionTree();
 }
 async function loadMappingData() {
-  await Promise.allSettled([loadInventoryAssets(), loadCollections(), loadMappingStatus()]);
+  await Promise.allSettled([loadInventoryAssets(), loadCollections(), loadMappingStatus(), loadPendingMappingReviews()]);
 }
 function loadInventoryAssets() {
   if (inventoryTask) return inventoryTask;
@@ -469,6 +508,22 @@ function loadMappingStatus({ invalidate = false } = {}) {
     state.mappingLoading = false; renderCollectionTree(); renderAssetCollectionTree(); renderAssets(); renderMappings();
   })().finally(() => { mappingTask = null; });
   return mappingTask;
+}
+function loadPendingMappingReviews() {
+  if (reviewTask) return reviewTask;
+  reviewTask = (async () => {
+    state.reviewStatusLoading = true; state.reviewStatusKnown = false; renderAssetSelection();
+    try {
+      const rows = await getPendingVerification();
+      if (!Array.isArray(rows)) throw new Error('Invalid mapping review response');
+      state.pendingReviews = rows; state.reviewStatusKnown = true;
+    } catch (error) {
+      state.pendingReviews = []; console.warn('Mapping review status is unavailable.', error);
+    } finally {
+      state.reviewStatusLoading = false; renderAssetSelection();
+    }
+  })().finally(() => { reviewTask = null; });
+  return reviewTask;
 }
 let ifcMetadataVersion = 0;
 let ifcMetadataStale = false;
@@ -522,7 +577,7 @@ async function start() {
   refreshButton.addEventListener('click', async () => { if (refreshButton.disabled) return; refreshButton.disabled = true; try { await viewerRefresh(); $('model-last-refreshed').textContent = `Last refreshed: ${new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' }).format(new Date())}`; } finally { refreshButton.disabled = false; } });
   const mappingNotice = document.createElement('p'); mappingNotice.id = 'mapping-load-notice'; mappingNotice.className = 'pane-help'; mappingNotice.setAttribute('role', 'status'); mappingNotice.hidden = true; $('mapping-list').before(mappingNotice);
   window.addEventListener('storage', event => {
-    if (event.key === MAPPING_INVALIDATION_KEY) void loadMappingStatus({ invalidate: true });
+    if (event.key === MAPPING_INVALIDATION_KEY) { void loadMappingStatus({ invalidate: true }); void loadPendingMappingReviews(); }
     if (event.key === IFC_REFRESH_KEY) {
       void loadIfcMetadata({ refresh: true });
     }
