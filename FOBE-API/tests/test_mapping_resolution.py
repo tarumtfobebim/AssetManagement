@@ -5,7 +5,18 @@ from mapping_change_detection import source_revision
 
 
 @pytest.fixture
-def fixture(monkeypatch):
+def fixture(monkeypatch, tmp_path):
+    from room_resolution import automatic_room_candidates
+    import ifcopenshell
+    from ifc_sync import IfcSynchronizer
+    from sqlite_ifc_provider import SqliteIfcProvider
+    source = tmp_path / 'sources'; source.mkdir()
+    model = ifcopenshell.file(schema='IFC4')
+    model.create_entity('IfcWall', GlobalId='0abcdefghijklmnopqrstu', Name='Fixture')
+    model.write(str(source / 'black.ifc'))
+    sync = IfcSynchronizer(tmp_path / 'ifc.db', source)
+    revision = sync.synchronize()['revision']
+    monkeypatch.setattr(api, 'IFC_INDEX_STORE', SqliteIfcProvider(sync.inventory))
     monkeypatch.setenv('FOBE_ENABLE_MAPPING_WRITES', 'true')
     monkeypatch.setenv('FOBE_MANUAL_RESOLUTION_ENABLED', 'true')
     monkeypatch.setenv('FOBE_VERIFICATION_TOKEN', 'test-secret')
@@ -19,13 +30,14 @@ def fixture(monkeypatch):
         def resolve_mapping(self, **kwargs): self.calls.append(kwargs); return {'resolution': 'REMAP' if kwargs['replacement'] else 'UNLINK'}
     store = Store()
     monkeypatch.setattr(api, 'mapping_store', lambda: store)
+    monkeypatch.setattr(api, 'current_rooms', lambda: automatic_room_candidates(['black', 'white'], ['Black Box, D108C', 'White Box, D108G']))
     monkeypatch.setattr(api, 'load_verification_bundle', lambda: None)
     def snapshots(model, guid, item, bundle):
         if item == 'new': return ({'ifc': original['ifc'], 'itemit': {'id': 'new', 'name': 'New asset', 'current_location': 'Black Box, D108C'}}, available)
         return original.copy(), available.copy()
     monkeypatch.setattr(api, 'source_snapshots', snapshots)
     payload = {'model_key': 'black', 'ifc_global_id': 'gid', 'source_revision': source_revision({'latest': original, 'available': available}), 'expected_version': 1, 'expected_lifecycle': 'life', 'reason': 'Deleted', 'operation_id': 'operation-123'}
-    return TestClient(api.app), store, payload, row
+    return TestClient(api.app, headers={'X-IFC-Revision': revision}), store, payload, row
 
 
 def test_resolution_requires_feature_flags(fixture, monkeypatch):

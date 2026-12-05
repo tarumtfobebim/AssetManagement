@@ -1,4 +1,6 @@
 import json
+import sqlite3
+import uuid
 import sys
 from pathlib import Path
 
@@ -10,7 +12,8 @@ sys.path.insert(0, str(API_DIR))
 import main as api
 from display_name import FALLBACK_DISPLAY_NAME, default_display_name, resolved_display_name
 from firestore_mapping_store import MappingStoreUnavailable
-from ifc_index_store import IfcIndexError, IfcIndexStore
+from ifc_sync import IfcInventory
+from sqlite_ifc_provider import SqliteIfcProvider
 from mapped_assets_service import COLUMNS, MappedAssetsService
 
 
@@ -22,15 +25,19 @@ class Store:
         return self.rows
 
 
-def write_indexes(tmp_path, elements_by_model):
-    models = []
-    for key, elements in elements_by_model.items():
-        filename = f"{key}.index.json"
-        (tmp_path / filename).write_text(json.dumps({
-            "schemaVersion": "1.0", "modelKey": key, "elements": elements,
-        }), encoding="utf-8")
-        models.append({"key": key, "file": filename})
-    (tmp_path / "manifest.json").write_text(json.dumps({"schemaVersion": "1.0", "models": models}), encoding="utf-8")
+def sqlite_indexes(tmp_path, elements_by_model):
+    inventory = IfcInventory(tmp_path / (uuid.uuid4().hex + '.db'))
+    inventory.initialize()
+    revision = 'a' * 64
+    with inventory.connect() as conn:
+        conn.execute('INSERT INTO ifc_revisions VALUES (?,?)', (revision, '2026-01-01'))
+        conn.execute("INSERT INTO ifc_sync_metadata(key,value) VALUES('active_revision',?)", (revision,))
+        for key, elements in elements_by_model.items():
+            cur = conn.execute('INSERT INTO ifc_models(model_key,source_file,source_sha256,extraction_version,created_at) VALUES (?,?,?,?,?)', (key, key + '.ifc', 'b'*64, 'test', '2026-01-01'))
+            conn.execute('INSERT INTO ifc_revision_models VALUES (?,?,?)', (revision, key, cur.lastrowid))
+            for item in elements:
+                conn.execute('INSERT INTO ifc_elements VALUES (?,?,?)', (cur.lastrowid, item['identity']['globalId'], json.dumps(item)))
+    return SqliteIfcProvider(inventory)
 
 
 def element(model, global_id="gid"):
@@ -46,8 +53,7 @@ def asset(item_id="item-1", active=True):
 
 
 def service(tmp_path, mappings, assets, indexes=None):
-    write_indexes(tmp_path, indexes or {"white": [element("white")]})
-    return MappedAssetsService(Store(mappings), IfcIndexStore(tmp_path), lambda **_: assets)
+    return MappedAssetsService(Store(mappings), sqlite_indexes(tmp_path, indexes or {"white": [element("white")]}), lambda **_: assets)
 
 
 def test_three_way_join_uses_is_mapped_and_csv(tmp_path):
@@ -90,14 +96,12 @@ def test_duplicate_mapping_and_index_identities_are_rejected(tmp_path):
     with pytest.raises(ValueError, match="Duplicate confirmed"):
         service(tmp_path, [mapping(), mapping()], [asset()]).dataframe()
     duplicate = [element("white"), element("white")]
-    write_indexes(tmp_path, {"white": duplicate})
-    with pytest.raises(IfcIndexError, match="duplicate identity"):
-        IfcIndexStore(tmp_path).records()
+    with pytest.raises(sqlite3.IntegrityError):
+        sqlite_indexes(tmp_path, {"white": duplicate})
 
 
 def test_building_overview_resolution_matches_frontend_semantics(tmp_path):
-    write_indexes(tmp_path, {"building": [element("building")], "white": [element("white")]})
-    indexes = IfcIndexStore(tmp_path)
+    indexes = sqlite_indexes(tmp_path, {"building": [element("building")], "white": [element("white")]})
     assert indexes.resolve_mapping_identity("building", "gid") == ("white", "gid")
     assert indexes.get("white", "gid")["model_key"] == "white"
 
@@ -106,8 +110,7 @@ def test_firestore_failure_is_not_converted_to_empty_result(tmp_path):
     class FailingStore:
         def list(self):
             raise MappingStoreUnavailable("Firestore unavailable")
-    write_indexes(tmp_path, {"white": [element("white")]})
-    unified = MappedAssetsService(FailingStore(), IfcIndexStore(tmp_path), lambda **_: [])
+    unified = MappedAssetsService(FailingStore(), sqlite_indexes(tmp_path, {"white": [element("white")]}), lambda **_: [])
     with pytest.raises(MappingStoreUnavailable):
         unified.records()
 

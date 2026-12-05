@@ -1,4 +1,4 @@
-﻿import importlib.util
+import importlib.util
 from contextlib import closing
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -299,7 +299,19 @@ with SyncRunLock(root/"data"/"asset_sync.lock", started_at=now):
             source = '''import importlib.util, os, pathlib, sys, time
 spec=importlib.util.spec_from_file_location("sm",sys.argv[1]); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 r=pathlib.Path(sys.argv[2]); m.ROOT=r; m.LOGS=r/"logs"; m.STATE=m.LOGS/"service-manager-status.json"; m.STOP=m.LOGS/"service-manager.stop"; m.LOCK=m.LOGS/"service-manager.lock"; m.DB=r/"data"/"asset_sync.db"; m.PYTHON=pathlib.Path(sys.executable); m.API=r/"worker.py"; m.WATCHER=r/"worker.py"; m.SYNC=r/"fake sync.cmd"
-m.node_executable=lambda:sys.executable; m.watcher_exists=lambda:False; m.port_open=lambda *_:False; m.health=lambda *_:False
+m.node_executable=lambda:sys.executable; m.watcher_exists=lambda:False; m.port_open=lambda *_:False; m.health=lambda *_:True; m.backend_refresh_active=lambda *_:False
+sys.path.insert(0,str(pathlib.Path(sys.argv[1]).parents[1])); sys.path.insert(0,str(pathlib.Path(sys.argv[1]).parents[1]/"FOBE-API"))
+from refresh_jobs import RefreshJobs
+from storage.database import latest_completed_sync
+from datetime import datetime, timezone
+import subprocess
+def latest():
+ value=latest_completed_sync(m.DB,now=datetime.now(timezone.utc)); return value.isoformat() if value else None
+def request(_url,due):
+ def runner(_cmd,**kw): return subprocess.run([sys.executable,str(r/"fake sync.py"),str(pathlib.Path(sys.argv[1]).parents[1]),str(r)],**kw)
+ jobs=RefreshJobs(r,lambda ok,stage,ifc:{"warnings":[]},latest,runner=runner,spawn_thread=False,ifc_sync=lambda:{"status":"SUCCESS","revision":"a"*64},fragment_sync=lambda rev:{"status":"SUCCESS"},profile_status=lambda:{"status":"SUCCESS","attempted_at":"fixture","last_sync_started_at":"fixture"})
+ return 0 if jobs.start(scheduled_due=due)['status']=='COMPLETED' else 1
+m.request_coordinated_refresh=request
 os.environ.update(GITHUB_TOKEN="fixture",REPO_OWNER="fixture",REPO_NAME="fixture")
 original_sleep=time.sleep; time.sleep=lambda seconds:original_sleep(min(seconds,0.05))
 sys.exit(m.run())
@@ -319,6 +331,10 @@ sys.exit(m.run())
                     self.assertEqual(conn.execute('pragma integrity_check').fetchone()[0], 'ok')
                     self.assertEqual(conn.execute('select count(*) from writes').fetchone()[0], 1)
                     self.assertEqual(conn.execute('select count(*) from sync_runs').fetchone()[0], 1)
+                    status, outcomes = conn.execute('select status, outcomes from coordinated_refresh_occurrences').fetchone()
+                    self.assertEqual(status, 'COMPLETED')
+                    self.assertTrue(all(json.loads(outcomes)[key]['status'] == 'SUCCESS' for key in ('itemit_outcome', 'profile_outcome', 'ifc_outcome', 'fragment_outcome')))
+                    self.assertEqual(json.loads(outcomes)['comparison_outcome'], 'SUCCESS')
                 self.assertFalse((root / 'data' / 'asset_sync.lock').exists())
             finally:
                 (root / 'release').write_text('yes', encoding='utf-8')
@@ -375,8 +391,21 @@ while True: time.sleep(.05)
                 source = '''import importlib.util, os, pathlib, sys, time
 spec=importlib.util.spec_from_file_location("sm",sys.argv[1]); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 r=pathlib.Path(sys.argv[2]); m.ROOT=r; m.LOGS=r/"logs"; m.STATE=m.LOGS/"service-manager-status.json"; m.STOP=m.LOGS/"service-manager.stop"; m.LOCK=m.LOGS/"service-manager.lock"; m.DB=r/"data"/"asset_sync.db"; m.PYTHON=pathlib.Path(sys.executable); m.API=r/"api_wrapper.py"; m.WATCHER=r/"watcher.py"; m.SYNC=r/"scheduled.cmd"
-m.node_executable=lambda:sys.executable; m.watcher_exists=lambda:False; m.port_open=lambda *_:False; m.health=lambda *_:False
-original_latest=m.latest_completed; m.latest_completed=lambda db,now: now if not (r/"started").exists() else original_latest(db,now)
+m.node_executable=lambda:sys.executable; m.watcher_exists=lambda:False; m.port_open=lambda *_:False; m.health=lambda *_:(r/"started").exists(); m.backend_refresh_active=lambda *_:False
+sys.path.insert(0,str(pathlib.Path(sys.argv[1]).parents[1])); sys.path.insert(0,str(pathlib.Path(sys.argv[1]).parents[1]/"FOBE-API"))
+from refresh_jobs import RefreshJobs
+from storage.database import latest_completed_sync
+from datetime import datetime, timezone
+from types import SimpleNamespace
+def latest():
+ value=latest_completed_sync(m.DB,now=datetime.now(timezone.utc)); return value.isoformat() if value else None
+def request(_url,due):
+ def runner(_cmd,**kw):
+  if latest(): return SimpleNamespace(returncode=76)
+  (r/"competing").write_text("unexpected ItemIT run"); return SimpleNamespace(returncode=1)
+ jobs=RefreshJobs(r,lambda ok,stage,ifc:{"warnings":[]},latest,runner=runner,spawn_thread=False,ifc_sync=lambda:{"status":"UNCHANGED","revision":"a"*64},fragment_sync=lambda rev:{"status":"SUCCESS"},profile_status=lambda:{"status":"SUCCESS","attempted_at":"fixture","last_sync_started_at":"fixture"})
+ return 0 if jobs.start(scheduled_due=due)['status']=='COMPLETED' else 1
+m.request_coordinated_refresh=request
 os.environ.update(GITHUB_TOKEN="fixture",REPO_OWNER="fixture",REPO_NAME="fixture")
 original_sleep=time.sleep; time.sleep=lambda seconds:original_sleep(min(seconds,0.05))
 sys.exit(m.run())
@@ -433,6 +462,11 @@ sys.exit(m.run())
                         self.assertEqual(conn.execute('pragma integrity_check').fetchone()[0], 'ok')
                         self.assertEqual(conn.execute('select count(*) from writes').fetchone()[0], 1)
                         self.assertEqual(conn.execute('select count(*) from sync_runs where process_completed_at is not null').fetchone()[0], 1)
+                        if mode == 'refresh_crash_restart':
+                            status, outcomes = conn.execute('select status, outcomes from coordinated_refresh_occurrences').fetchone()
+                            self.assertEqual(status, 'COMPLETED')
+                            self.assertEqual(json.loads(outcomes)['itemit_outcome']['status'], 'SUCCESS')
+                            self.assertEqual(json.loads(outcomes)['comparison_outcome'], 'SUCCESS')
                     self.assertIsNotNone(manager.latest_completed(db, datetime.now(timezone.utc)))
                     self.assertFalse((root / 'competing').exists())
                 finally:

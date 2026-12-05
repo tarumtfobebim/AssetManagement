@@ -1,3 +1,5 @@
+import { getIfcActiveRevision, getIfcRevisionModel, setIfcInventoryRevision } from './api.js';
+
 export const INDEX_SCHEMA_VERSION = '1.0';
 
 // These IFC entities describe definitions, model hierarchy, or reference data.
@@ -42,22 +44,39 @@ function validElement(element, modelKey) {
   return element && element.identity?.modelKey === modelKey && typeof element.identity.globalId === 'string' && element.identity.globalId.length > 0;
 }
 
-const staticPath = path => `${import.meta.env.BASE_URL}${path}`;
-
-export async function loadIfcIndexes(url = staticPath('ifc-index/manifest.json'), { forceRefresh = false } = {}) {
-  const requestOptions = forceRefresh ? { cache: 'no-store' } : undefined;
-  const response = await fetch(url, requestOptions);
-  if (!response.ok) throw new Error(`IFC index manifest is unavailable (${response.status}). Generate it from trusted IFC source files first.`);
-  const manifest = await response.json();
-  if (manifest.schemaVersion !== INDEX_SCHEMA_VERSION || !Array.isArray(manifest.models)) throw new Error('IFC index manifest has an unsupported schema. Regenerate it with this application.');
-  const indexes = await Promise.all(manifest.models.map(async model => {
-    const indexResponse = await fetch(staticPath(`ifc-index/${model.file}`), requestOptions);
-    if (!indexResponse.ok) throw new Error(`IFC index for ${model.key} is unavailable.`);
-    const index = await indexResponse.json();
-    if (index.schemaVersion !== INDEX_SCHEMA_VERSION || index.modelKey !== model.key || !Array.isArray(index.elements) || !index.elements.every(element => validElement(element, model.key))) throw new Error(`IFC index for ${model.key} is invalid or contains non-stable identities.`);
+let sqliteInventoryCache = null;
+let sqliteLoadSequence = 0;
+export async function loadSqliteIfcIndexes({ revision, getActive = getIfcActiveRevision, getModel = getIfcRevisionModel, previous = null, retryExpired = true } = {}) {
+  const active = await getActive();
+  if (!/^[a-f0-9]{64}$/.test(active?.revision || '') || !Array.isArray(active.models) || !active.models.length) throw new Error('IFC inventory metadata is invalid.');
+  if (revision && revision !== active.revision) throw new Error('The IFC revision changed during refresh. Refresh again to load the current inventory.');
+  const keys = new Set();
+  for (const model of active.models) {
+    if (typeof model.modelKey !== 'string' || !model.modelKey || keys.has(model.modelKey) || !Number.isInteger(model.elementCount) || model.elementCount < 0 || !/^[a-f0-9]{64}$/.test(model.sourceSha256 || '') || typeof model.sourceFile !== 'string' || !/^[^/\\]+\.ifc$/i.test(model.sourceFile)) throw new Error('IFC inventory metadata is invalid.');
+    keys.add(model.modelKey);
+  }
+  if (previous?.revision === active.revision && active.models.length === previous.indexes.size && active.models.every(model => {
+    const index = previous.indexes.get(model.modelKey);
+    return index && index.sourceFile === model.sourceFile && index.sourceSha256 === model.sourceSha256 && index.elements.length === model.elementCount;
+  })) return previous;
+  let indexes;
+  try { indexes = await Promise.all(active.models.map(async model => {
+    const index = await getModel(active.revision, model.modelKey);
+    if (index.schemaVersion !== INDEX_SCHEMA_VERSION || index.modelKey !== model.modelKey || index.sourceFile !== model.sourceFile || index.sourceSha256 !== model.sourceSha256 || !Array.isArray(index.elements) || index.elements.length !== model.elementCount || !index.elements.every(element => validElement(element, model.modelKey)) || new Set(index.elements.map(element => element.identity.globalId)).size !== index.elements.length) throw new Error(`IFC inventory for ${model.modelKey} is invalid.`);
     return index;
-  }));
-  return { manifest, indexes: new Map(indexes.map(index => [index.modelKey, index])) };
+  })); } catch (error) {
+    if (!revision && retryExpired && error?.status === 404) return loadSqliteIfcIndexes({ getActive, getModel, previous, retryExpired: false });
+    throw error;
+  }
+  return { revision: active.revision, manifest: { schemaVersion: INDEX_SCHEMA_VERSION, generatedAt: active.lastSuccessfulSync, models: active.models.map(model => ({ key: model.modelKey, name: model.modelKey })) }, indexes: new Map(indexes.map(index => [index.modelKey, index])) };
+}
+
+export async function loadIfcIndexes(_url, { revision } = {}) {
+  const sequence = ++sqliteLoadSequence;
+  const result = await loadSqliteIfcIndexes({ revision, previous: sqliteInventoryCache });
+  if (sequence !== sqliteLoadSequence) throw new Error('IFC inventory was superseded by a newer request.');
+  sqliteInventoryCache = result; setIfcInventoryRevision(result.revision);
+  return result;
 }
 
 export function resolveMappingIdentity(element, indexes) {

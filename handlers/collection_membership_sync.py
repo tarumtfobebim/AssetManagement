@@ -1,6 +1,5 @@
 """Safe, partial reconciliation of itemit Collection memberships."""
 from datetime import datetime, timezone
-import json
 
 
 VERIFIED_STATUSES = {"COMPLETE", "EMPTY"}
@@ -92,21 +91,4 @@ def reconcile(conn, membership_records, dry_run=True, run_started_at=None):
         conn.executemany("""UPDATE item_collections SET source = 'itemit_api',
             imported_at = ? WHERE item_id = ? AND collection_id = ?""",
             [(now, item_id, collection_id) for item_id, collection_id in changes["unchanged"]])
-        if run_started_at:
-            conn.execute('CREATE TABLE IF NOT EXISTS item_collection_monitor_snapshots (item_id TEXT NOT NULL, sync_started_at TEXT NOT NULL, snapshot_json TEXT NOT NULL, PRIMARY KEY(item_id, sync_started_at))')
-            for item_id in verified_items:
-                members = [{'id': row[0], 'name': row[1]} for row in conn.execute('SELECT c.id, c.name FROM item_collections ic JOIN collections c ON c.id=ic.collection_id WHERE ic.item_id=? ORDER BY c.id', (item_id,))]
-                encoded = json.dumps(members, sort_keys=True, ensure_ascii=False)
-                already_recorded = conn.execute('SELECT 1 FROM item_collection_monitor_snapshots WHERE item_id=? AND sync_started_at=?', (item_id, run_started_at)).fetchone()
-                if already_recorded:
-                    continue
-                previous = conn.execute('''SELECT s.snapshot_json FROM item_collection_monitor_snapshots s
-                    JOIN sync_runs r ON r.started_at=s.sync_started_at
-                    WHERE s.item_id=? AND r.status='SUCCESS' AND r.process_completed_at IS NOT NULL
-                    ORDER BY s.rowid DESC LIMIT 1''', (item_id,)).fetchone()
-                if previous is not None and json.loads(previous[0]) != members:
-                    conn.execute('''INSERT INTO change_events (event_type,item_id,previous_value,new_value,detected_at,entity_type,entity_id,sync_started_at)
-                      VALUES ('ITEM_COLLECTIONS_CHANGED', ?, ?, ?, ?, 'ITEM', ?, ?)''',
-                      (item_id, previous[0], encoded, now, item_id, run_started_at))
-                conn.execute('INSERT INTO item_collection_monitor_snapshots(item_id,sync_started_at,snapshot_json) VALUES (?,?,?)', (item_id, run_started_at, encoded))
     return summary

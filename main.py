@@ -7,8 +7,10 @@ import sys
 from datetime import datetime, timezone
 
 from storage.database import DB_PATH, save_initial_baseline, mark_sync_process_completed, latest_completed_sync
+from storage.database_config import connect_sqlite
 from handlers.collection_membership_sync import reconcile
 from storage.run_lock import SyncAlreadyRunning, SyncRunLock
+from storage.itemit_profiles import synchronize_profiles
 from handlers.change_handler import (
     build_index,
     get_pending_removals,
@@ -16,8 +18,8 @@ from handlers.change_handler import (
 )
 
 
-LOG_PATH = "data/sync.log"
-LOCK_PATH = "data/asset_sync.lock"
+LOG_PATH = DB_PATH.parent / "sync.log"
+LOCK_PATH = DB_PATH.with_suffix(".lock")
 
 
 def configure_logging():
@@ -43,6 +45,17 @@ def main(*, scheduled_due=None):
         result = run_sync(started_at)
         mark_sync_process_completed(started_at)
         return result
+
+
+def retry_profiles():
+    """Retry only profile enrichment for the last completed ItemIT snapshot."""
+    with SyncRunLock(LOCK_PATH, started_at=datetime.now(timezone.utc).isoformat()):
+        with connect_sqlite(DB_PATH) as conn:
+            run = conn.execute("SELECT started_at FROM sync_runs WHERE status='SUCCESS' AND process_completed_at IS NOT NULL ORDER BY process_completed_at DESC LIMIT 1").fetchone()
+            if not run: raise RuntimeError('No completed inventory available for profile retry')
+            import json
+            items = [json.loads(row[0]) for row in conn.execute('SELECT raw_json FROM items WHERE is_active=1')]
+        return 0 if synchronize_profiles(ItemitClient(), items, run[0], DB_PATH) == 'SUCCESS' else 1
 
 
 def run_sync(started_at):
@@ -94,16 +107,19 @@ def run_sync(started_at):
         run_started_at=started_at,
     )
     if initialized:
-        with sqlite3.connect(DB_PATH) as conn:
+        with connect_sqlite(DB_PATH) as conn:
             summary = reconcile(conn, membership_records, dry_run=True)
         print_collection_result(summary, "DRY_RUN")
         logging.info("Initial baseline saved; successful run recorded")
+        profile_status = synchronize_profiles(client, items, started_at, DB_PATH)
+        logging.info("ItemIT profile enrichment: %s", profile_status)
+        print("ItemIT profile enrichment:", profile_status)
         return
 
     # Before soft-deleting a missing UUID, fetch a second independent full
     # snapshot of that resource. A transient disappearance stops the sync.
     pending_items, pending_collections = get_pending_removals(
-        items, collections
+        items, collections, db_path=DB_PATH
     )
     if pending_items:
         print(f"Rechecking {len(pending_items)} missing item(s)...")
@@ -133,6 +149,7 @@ def run_sync(started_at):
         confirmed_removed_item_ids=pending_items,
         confirmed_removed_collection_ids=pending_collections,
         run_started_at=started_at,
+        db_path=DB_PATH,
     )
 
     print("\n--- CHANGE DETECTION RESULTS ---")
@@ -146,9 +163,12 @@ def run_sync(started_at):
     # Safe default for the scheduled task: report only until an administrator
     # has reviewed a complete snapshot and explicitly enables application.
     apply_memberships = os.getenv("ITEMIT_COLLECTION_SYNC_APPLY", "false").lower() in {"1", "true", "yes"}
-    with sqlite3.connect(DB_PATH) as conn:
+    with connect_sqlite(DB_PATH) as conn:
         summary = reconcile(conn, membership_records, dry_run=not apply_memberships, run_started_at=started_at)
     print_collection_result(summary, "APPLY" if apply_memberships else "DRY_RUN")
+    profile_status = synchronize_profiles(client, items, started_at, DB_PATH)
+    logging.info("ItemIT profile enrichment: %s", profile_status)
+    print("ItemIT profile enrichment:", profile_status)
 
 
 def print_collection_status(records):
@@ -184,9 +204,10 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser()
         parser.add_argument('--manual-refresh', action='store_true')
         parser.add_argument('--scheduled-due')
+        parser.add_argument('--profiles-only', action='store_true')
         args = parser.parse_args()
         due = datetime.fromisoformat(args.scheduled_due) if args.scheduled_due else None
-        sys.exit(main(scheduled_due=due) or 0)
+        sys.exit(retry_profiles() if args.profiles_only else (main(scheduled_due=due) or 0))
     except SyncAlreadyRunning as error:
         logging.basicConfig(level=logging.INFO)
         logging.warning("Synchronization skipped: %s", error)

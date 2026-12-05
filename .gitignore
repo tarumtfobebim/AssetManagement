@@ -223,10 +223,23 @@ tempCodeRunnerFile.py
 # Project runtime data
 *.db
 *.sqlite3
+*.db-wal
+*.db-shm
+*.sqlite3-wal
+*.sqlite3-shm
 data/
 input/
+/logs/
+/outputs/
+/frontend/outputs/
 /logs/service-manager-status.json
 /logs/service-manager.lock
+
+# Local recovery and editor artifacts (keep verified backups outside this repository).
+*.bak
+*.backup
+*.orig
+*.tmp
 
 # Frontend dependencies and build output
 node_modules/
@@ -248,3 +261,13 @@ __marimo__/
 
 # Original IFC source models are local assets, not repository content.
 /ifc-source/
+/fragment-source/
+/.ifc-index-candidate/
+/.ifc-index.publishing
+/public/.ifc-index.publishing
+/.ifc-index.stage-*/
+/public/.ifc-index.stage-*/
+/.ifc-index.previous-*/
+/public/.ifc-index.previous-*/
+/.ifc-candidate-*/
+/.ifc-index-candidate.previous-*/

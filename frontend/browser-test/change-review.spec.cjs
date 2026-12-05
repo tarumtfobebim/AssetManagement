@@ -1,11 +1,31 @@
 const { test, expect, chromium } = require('@playwright/test');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const net = require('node:net');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 
-let server, base;
+let server, base, ifcFixture, ifcTemp;
+const fixtureRooms = { rooms: [
+  { modelKey: 'black', displayName: 'Black', locations: ['Black Box, D108C', 'D108C, Black Box', 'BIM Centre, D108C, Black Box'] },
+  { modelKey: 'white', displayName: 'White', locations: ['White Box, D108G', 'D108G, White Box', 'BIM Centre, D108G, White Box'] },
+  { modelKey: 'research', displayName: 'Research', locations: ['Research Room, D108B', 'Research Room, D108B, BIM Centre'] },
+  { modelKey: 'foyer', displayName: 'Foyer', locations: ['Foyer, D108', 'D108, Foyer', 'BIM Centre, D108, Foyer'] }
+] };
 test.beforeAll(async () => {
+  const root = path.resolve(__dirname, '../..');
+  ifcTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'fobe-change-review-'));
+  const script = `import sqlite3,sys,json\nsys.path.insert(0,sys.argv[1]+'/FOBE-API')\nfrom ifc_sync import IfcInventory\ns=sqlite3.connect('file:'+sys.argv[1].replace(chr(92),'/')+'/data/ifc_sync.db?mode=ro',uri=True);d=sqlite3.connect(sys.argv[2]);s.backup(d);d.close();s.close()\ni=IfcInventory(sys.argv[2]);r=i.active_revision();models=i.models(r);print(json.dumps({'revision':r,'models':models,'indexes':{m['model_key']:i.index(m['model_key'],r) for m in models}}))`;
+  const copied = spawnSync(path.join(root, '.venv/Scripts/python.exe'), ['-c', script, root, path.join(ifcTemp, 'ifc.db')], { encoding: 'utf8', maxBuffer: 30 * 1024 * 1024 });
+  if (copied.status !== 0) throw new Error(`Unable to prepare isolated IFC inventory: ${copied.stderr}`);
+  const raw = JSON.parse(copied.stdout), names = { 'black-room': 'black', 'white-room': 'white', 'research-room': 'research' };
+  const indexes = Object.fromEntries(Object.entries(raw.indexes).map(([original, index]) => {
+    const key = names[original] || original;
+    return [key, { ...index, modelKey: key, sourceFile: `${key}.ifc`, elements: index.elements.map(element => ({ ...element, identity: { ...element.identity, modelKey: key } })) }];
+  }));
+  const models = raw.models.map(model => ({ modelKey: names[model.model_key] || model.model_key, sourceFile: `${names[model.model_key] || model.model_key}.ifc`, sourceSha256: model.source_sha256, elementCount: model.element_count }));
+  models.sort((a, b) => Number(b.modelKey === 'foyer') - Number(a.modelKey === 'foyer'));
+  ifcFixture = { revision: raw.revision, indexes, models };
   const socket = net.createServer(); await new Promise(resolve => socket.listen(0, '127.0.0.1', resolve));
   const port = socket.address().port; await new Promise(resolve => socket.close(resolve));
   base = `http://127.0.0.1:${port}/AssetManagement/`;
@@ -13,7 +33,7 @@ test.beforeAll(async () => {
   for (let i = 0; i < 100; i++) { try { if ((await fetch(base)).ok) return; } catch {} await new Promise(resolve => setTimeout(resolve, 100)); }
   throw new Error('Isolated Vite server did not start');
 });
-test.afterAll(async () => { if (server && !server.killed) server.kill(); });
+test.afterAll(async () => { if (server && !server.killed) server.kill(); if (ifcTemp) fs.rmSync(ifcTemp, { recursive: true, force: true }); });
 
 async function installMocks(page, internal, options = {}) {
   const record = { model_key: 'black', ifc_global_id: 'fixture-guid', itemit_item_id: 'fixture-asset', mapping_status: 'CONFIRMED', is_mapped: true, display_name: '  Fixture: Display  ', display_name_source: 'CUSTOM', mapping_lifecycle_id: 'fixture-life', verification_version: 2, verification_status: 'PENDING_VERIFICATION', source_revision: 'a'.repeat(64), verified_snapshots: { ifc: { ifc_name: 'Old' }, itemit: { name: 'Asset' } }, detected_sources: { ifc: { ifc_name: 'New' }, itemit: { name: 'Asset', current_location: 'D108C, Black Box' } }, detected_changes: [{ source: 'ifc', field: 'ifc_name', previous: 'Old', latest: 'New', type: 'MODIFIED' }] };
@@ -23,7 +43,9 @@ async function installMocks(page, internal, options = {}) {
   await page.route('**/api/**', async route => {
     const url = new URL(route.request().url()); const pathname = url.pathname.replace(/^\/api/, '');
     let result = [];
-    if (pathname === '/rooms') result = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../config/rooms.json'), 'utf8').replace(/^\uFEFF/, ''));
+    if (pathname === '/ifc/revisions/active') result = { revision: ifcFixture.revision, models: ifcFixture.models, lastSuccessfulSync: '2026-01-01T00:00:00Z' };
+    else if (/^\/ifc\/revisions\/[^/]+\/models\/[^/]+$/.test(pathname)) result = ifcFixture.indexes[decodeURIComponent(pathname.split('/').pop())];
+    else if (pathname === '/rooms') result = fixtureRooms;
     else if (pathname === '/mappings/verification-capability') { if (options.missingCapability) { await route.fulfill({ status: 404, contentType: 'text/html', body: 'Not found' }); return; } result = { can_read: internal, can_verify: internal }; }
     else if (pathname === '/mappings/resolution-capability') result = { can_read_history: Boolean(options.resolution), can_unlink: Boolean(options.resolution), can_remap: Boolean(options.resolution) };
     else if (pathname === '/mappings/history') result = options.historyRecords || [];
@@ -35,8 +57,8 @@ async function installMocks(page, internal, options = {}) {
     else if (pathname === '/sync/refresh') { refreshed = true; refreshStarts++; result = { job_id: 'fixture-job', status: options.waiting ? 'WAITING_FOR_SYNC' : options.refreshFail ? 'FAILED' : 'COMPLETED', last_successful_itemit_sync: '2026-01-01', last_successful_ifc_retrieval: '2026-01-01', summary: { requiring_review: rows.length, modified: rows.length, deleted: 0 }, warnings: [] }; }
     else if (pathname === '/sync/refresh/fixture-job') { await waitForSync; result = { job_id: 'fixture-job', status: 'COMPLETED', summary: { requiring_review: rows.length }, warnings: [] }; }
     else if (pathname === '/health') result = { status: 'ok', last_successful_sync: null };
-    else if (pathname === '/assets') result = [...(refreshed && options.deleted ? [] : [{ id: 'fixture-asset', name: 'Asset', current_location: 'D108, Foyer', serial: refreshed && options.changed ? 'new-serial' : 'serial', is_active: true, collections: [] }]), ...(options.resolution ? [{ id: 'replacement-asset', name: 'Replacement', current_location: options.unmapped ? 'D108, Foyer' : 'D108C, Black Box', is_active: true, collections: [] }] : []), ...(options.extraAssets || [])];
-    else if (pathname === '/assets/fixture-asset') { if (refreshed && options.deleted) { await route.fulfill({ status: 404, json: { detail: 'not found' } }); return; } result = { id: 'fixture-asset', name: 'Asset', current_location: 'D108, Foyer', serial: 'serial', is_active: true, collections: [] }; }
+    else if (pathname === '/assets') result = [...(refreshed && options.deleted ? [] : [{ id: 'fixture-asset', name: 'Asset', type: 'asset', current_location: 'D108, Foyer', serial: refreshed && options.changed ? 'new-serial' : 'serial', is_active: true, collections: [] }]), ...(options.resolution ? [{ id: 'replacement-asset', name: 'Replacement', current_location: options.unmapped ? 'D108, Foyer' : 'D108C, Black Box', is_active: true, collections: [] }] : []), ...(options.extraAssets || [])];
+    else if (pathname === '/assets/fixture-asset') { if (refreshed && options.deleted) { await route.fulfill({ status: 404, json: { detail: 'not found' } }); return; } result = { id: 'fixture-asset', name: 'Asset', type: 'asset', current_location: 'D108, Foyer', serial: 'serial', is_active: true, collections: [] }; }
     else if (pathname === '/assets/replacement-asset') result = { id: 'replacement-asset', name: 'Replacement', current_location: options.unmapped ? 'D108, Foyer' : 'D108C, Black Box', is_active: true, collections: [] };
     else if (pathname.startsWith('/assets/') && options.extraAssets?.some(asset => pathname === `/assets/${asset.id}`)) result = options.extraAssets.find(asset => pathname === `/assets/${asset.id}`);
     else if (pathname === '/mappings/status' && options.dynamicMapped) { selectedMapping = { ...record, ...(edited ? { display_name: edited.display_name, display_name_source: 'CUSTOM' } : {}), model_key: url.searchParams.get('model_key'), ifc_global_id: url.searchParams.get('ifc_global_id') }; result = selectedMapping; }
@@ -83,10 +105,25 @@ test('all models show initially and specific models filter both inventories', as
   await expect(page.locator('#asset-list')).toContainText('White item');
 });
 
+test('automatic room recommendations filter without authorizing mapping', async ({ page }) => {
+  await installMocks(page, true, { unmapped: true, extraAssets: [{ id: 'black-auto', name: 'Suggested asset', current_location: 'Black Box, D108C', is_active: true }] });
+  await page.route('**/api/rooms', route => route.fulfill({ json: { rooms: [
+    { modelKey: 'black', displayName: 'Black', locations: [], recommendedLocations: ['Black Box, D108C'] },
+    { modelKey: 'foyer', displayName: 'Foyer', locations: ['Foyer, D108'], recommendedLocations: [] }
+  ] } }));
+  await page.goto(base + 'asset-mapping.html');
+  await expect(page.locator('#index-state')).toContainText('4 mapping models');
+  await page.locator('#model').selectOption('black', { force: true });
+  await expect(page.locator('#asset-list')).toContainText('Suggested asset');
+  await page.locator('#ifc-list .list-row').first().click();
+  await page.getByRole('button', { name: /Suggested asset/ }).click();
+  await expect(page.locator('#confirm')).toBeDisabled();
+});
+
 test('room filtering applies after a delayed registry response', async ({ page }) => {
   await installMocks(page, true, { unmapped: true, extraAssets: [{ id: 'black', name: 'Black item', current_location: 'Black Box, D108C', is_active: true }] });
   let release; const waiting = new Promise(resolve => { release = resolve; });
-  await page.route('**/api/rooms', async route => { await waiting; await route.fulfill({ json: JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../config/rooms.json'), 'utf8').replace(/^\uFEFF/, '')) }); });
+  await page.route('**/api/rooms', async route => { await waiting; await route.fulfill({ json: fixtureRooms }); });
   await page.goto(base + 'asset-mapping.html');
   release();
   await expect(page.locator('#index-state')).toContainText('4 mapping models');
@@ -108,7 +145,7 @@ test('selected IFC enforces room eligibility independently of location filter', 
   const location = page.locator('#location');
   await page.locator('#model').evaluate(el => { el.add(new Option('Building Overview', 'building')); el.value = 'building'; el.dispatchEvent(new Event('change', { bubbles: true })); });
   await expect(location.locator('..').locator('..')).toBeVisible();
-  await location.selectOption('black', { force: true });
+  await location.selectOption('location:D108C, Black Box', { force: true });
   await page.locator('#model').selectOption('foyer', { force: true });
   await page.locator('#ifc-list .list-row').first().click();
   await expect(location.locator('..').locator('..')).toBeHidden();
@@ -166,8 +203,8 @@ test('room mismatch is visible and cannot be verified', async ({ page }) => {
   await page.locator('#change-review-view').click();
   await page.getByRole('button', { name: /Fixture: Display/ }).click();
   await expect(page.locator('.change-review-warning').filter({ hasText: 'different room' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Verify changes' })).toBeDisabled();
-  await expect(page.getByRole('button', { name: 'Manage mapping' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Verify changes' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Resolve mapping' })).toBeVisible();
 });
 
 test('previously verified mappings with a room mismatch remain manageable', async ({ page }) => {
@@ -175,10 +212,10 @@ test('previously verified mappings with a room mismatch remain manageable', asyn
   await page.goto(base + 'asset-mapping.html');
   await page.locator('#change-review-view').click();
   const row = page.getByRole('button', { name: /Fixture: Display/ });
-  await expect(row).toContainText('Room mismatch');
+  await expect(row).toContainText('Location mismatch');
   await row.click();
-  await expect(page.getByRole('button', { name: 'Manage mapping' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Verify changes' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Resolve mapping' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Verify changes' })).toHaveCount(0);
 });
 
 test('review navigation loads persisted records without starting synchronization and survives reload', async ({ page }) => {
@@ -254,13 +291,13 @@ test('filter dropdown is accessible, unclipped, keyboard navigable and works wit
   await trigger.click(); await page.locator('#change-review-count').click(); await expect(menu).toBeHidden();
 });
 
-test('mapped and unmapped changes expand inline one at a time', async ({ page }) => {
+test('mapped changes expand inline one at a time and unmapped changes remain hidden', async ({ page }) => {
   const fixture = await installMocks(page, true, { unmappedChanges: [{ source_category: 'itemit', source_identity: 'unmapped-a', source_name: 'Unmapped asset', changed_fields: { serial: { previous: 'before', latest: 'after' } } }] });
   const first = fixture.rows()[0];
   fixture.setRows([first, { ...first, ifc_global_id: 'second-guid', itemit_item_id: 'second-asset', display_name: 'Second mapped item' }]);
   await page.goto(base + 'asset-mapping.html'); await page.locator('#change-review-view').click();
-  const cards = page.locator('.change-review-card'); await expect(cards).toHaveCount(3);
-  const a = cards.nth(0), b = cards.nth(1), c = cards.nth(2);
+  const cards = page.locator('.change-review-card'); await expect(cards).toHaveCount(2);
+  const a = cards.nth(0), b = cards.nth(1);
   await a.locator('button.change-review-row').click();
   await expect(a.locator('.change-review-table')).toBeVisible();
   await expect(a.locator('.review-property-source')).toHaveText('IFC');
@@ -276,12 +313,10 @@ test('mapped and unmapped changes expand inline one at a time', async ({ page })
   await expect(a.locator('.change-review-detail')).toHaveCount(0);
   await expect(b.locator('.change-review-table')).toBeVisible();
   await b.locator('button.change-review-row').click(); await expect(b.locator('.change-review-detail')).toHaveCount(0);
-  await c.locator('button.change-review-row').click();
-  await expect(c.locator('.change-review-table')).toContainText('after');
-  await expect(c.getByRole('button', { name: 'Verify changes' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /Unmapped asset/ })).toHaveCount(0);
   await a.locator('button.change-review-row').click(); await a.getByRole('button', { name: 'Review later' }).click();
-  await expect(a.locator('.change-review-detail')).toHaveCount(0); await expect(cards).toHaveCount(3);
-  await expect(page.locator('#change-review-count')).toHaveText('(3)');
+  await expect(a.locator('.change-review-detail')).toHaveCount(0); await expect(cards).toHaveCount(2);
+  await expect(page.locator('#change-review-count')).toHaveText('(2)');
 });
 
 test('grouped filters show mapped and unmapped modifications, deletions and availability issues', async ({ page }) => {
@@ -299,7 +334,7 @@ test('grouped filters show mapped and unmapped modifications, deletions and avai
   const filter = page.locator('[data-filter]');
   await filter.selectOption('modified');
   await expect(page.getByRole('button', { name: /Modified item/ })).toBeVisible();
-  await expect(page.getByRole('button', { name: /Unmapped change/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Unmapped change/ })).toHaveCount(0);
   await expect(page.getByRole('button', { name: /Restored item/ })).toHaveCount(0);
   await filter.selectOption('deleted');
   for (let i = 0; i < 3; i++) await expect(page.getByRole('button', { name: new RegExp(`Deleted ${i}`) })).toBeVisible();
@@ -317,13 +352,13 @@ test('availability filter distinguishes filtered totals and keeps baseline warni
   const row = fixture.rows()[0];
   fixture.setRows([{ ...row, display_name: 'Modified desk' }, { ...row, ifc_global_id: 'baseline-warning', display_name: 'Offline desk', verification_status: 'BASELINE_REQUIRED', unavailable_sources: ['ifc'], detected_changes: [] }]);
   await page.goto(base + 'asset-mapping.html'); await page.locator('#change-review-view').click();
-  await expect(page.locator('#change-review-count')).toHaveText('(1)');
-  await expect(page.locator('[data-notice]')).toHaveText('1 change to review');
+  await expect(page.locator('#change-review-count')).toHaveText('(2)');
+  await expect(page.locator('[data-notice]')).toHaveText('2 changes to review');
   await page.locator('[data-filter]').selectOption('unavailable');
-  await expect(page.locator('[data-notice]')).toHaveText('0 changes shown · 1 change to review');
-  await expect(page.getByText(/Data unavailable for Offline desk/)).toBeVisible();
+  await expect(page.locator('[data-notice]')).toHaveText('1 change shown · 2 changes to review');
+  await expect(page.getByRole('button', { name: /Offline desk/ })).toBeVisible();
   await expect(page.getByText('No matching changes. Try another filter.')).toHaveCount(0);
-  await expect(page.getByRole('heading', { name: 'Mapped assets' })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Mapped assets' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Unmapped assets' })).toHaveCount(0);
   await page.locator('[data-search]').fill('no match');
   await expect(page.getByText('No matching changes. Try another filter.')).toBeVisible();
@@ -365,11 +400,11 @@ test('refresh updates an open review and returns to mapping when no records rema
   await expect(page.locator('#change-review-count')).toHaveText('(1)');
   await page.locator('#change-review-view').click();
   await expect(page.locator('.change-review-row')).toHaveCount(1);
-  await page.getByRole('button', { name: 'Refresh data' }).click();
+  await page.getByRole('button', { name: 'Retrieve all data' }).click();
   await expect(page.locator('.change-review-row')).toHaveCount(1);
-  await expect(page.getByRole('button', { name: 'Refresh data' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Retrieve all data' })).toBeEnabled();
   fixture.setRows([]);
-  await page.getByRole('button', { name: 'Refresh data' }).click();
+  await page.getByRole('button', { name: 'Retrieve all data' }).click();
   await expect(page.getByRole('heading', { name: 'Mapping review' })).toBeVisible();
   await expect(page.locator('#change-review-count')).toHaveText('(0)');
 });
@@ -377,14 +412,14 @@ test('refresh updates an open review and returns to mapping when no records rema
 test('change review remains accessible while a manual refresh waits for scheduled sync', async ({ page }) => {
   const fixture = await installMocks(page, true, { waiting: true });
   await page.goto(base + 'asset-mapping.html');
-  await page.getByRole('button', { name: 'Refresh data' }).click();
+  await page.getByRole('button', { name: 'Retrieve all data' }).click();
   await expect(page.getByText('Waiting for scheduled synchronization')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Refresh data' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Retrieve all data' })).toBeDisabled();
   await page.locator('#change-review-view').click();
   await expect(page.locator('.change-review-row')).toHaveCount(1);
   await page.locator('#mapping-review-view').click();
   fixture.releaseWait();
-  await expect(page.getByRole('button', { name: 'Refresh data' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Retrieve all data' })).toBeEnabled();
   await expect(page.getByRole('heading', { name: 'Mapping review' })).toBeVisible();
   await page.locator('#change-review-view').click();
   await expect(page.getByRole('region', { name: 'Change review' })).toBeVisible();
@@ -421,69 +456,60 @@ test('disabled capability is read-only but mapping navigation remains available'
   await expect(page.locator('a[href="./asset-mapping.html"]')).toBeVisible();
 });
 
-test('unlink requires reason and confirmation and retains cancelled review', async ({ page }) => {
-  const fixture = await installMocks(page, true, { resolution: true, record: { verification_status: 'BOTH_DELETED' } });
-  await page.goto(base + 'asset-mapping.html'); await page.getByRole('button', { name: 'Refresh data' }).click();
-  await page.getByRole('button', { name: /Fixture: Display/ }).click();
-  await page.getByRole('button', { name: 'Unlink mapping' }).click(); await expect(page.getByText('A resolution reason is required.')).toBeVisible();
-  await page.getByLabel('Resolution reason').fill('Both sources removed');
-  page.once('dialog', dialog => dialog.dismiss()); await page.getByRole('button', { name: 'Unlink mapping' }).click(); expect(fixture.resolutions()).toHaveLength(0);
-  page.once('dialog', dialog => dialog.accept()); await page.getByRole('button', { name: 'Unlink mapping' }).click();
-  await expect(page.getByText('Mapping unlinked and archived.')).toBeVisible(); expect(fixture.resolutions()).toHaveLength(1);
-  expect(fixture.resolutions()[0].payload.expected_lifecycle).toBe('fixture-life');
+test('restored IFC shows clear conditions without a zero-property summary', async ({ page }) => {
+  await installMocks(page, true, { record: { restored_sources: ['ifc'], detected_changes: [], detected_sources: { ifc: { ifc_global_id: 'fixture-guid' }, itemit: { id: 'fixture-asset', current_location: 'D108C, Black Box' } } } });
+  await page.goto(base + 'asset-mapping.html'); await page.locator('#change-review-view').click();
+  const card = page.locator('.change-review-card').first();
+  await expect(card).toContainText('IFC element restored');
+  await expect(card).not.toContainText('0 modified properties');
+  await card.locator('.change-review-row').click();
+  await expect(card.locator('.change-review-conditions')).toContainText('Previous condition');
+  await expect(card.locator('.change-review-conditions')).toContainText('Deleted');
+  await expect(card.locator('.change-review-conditions')).toContainText('Restored');
+  await expect(card).toContainText('Original GlobalId matched');
+  await expect(card).toContainText('No detected property differences');
+  await expect(card).toContainText('Room compatibility valid');
+  await expect(card).toContainText('Existing mapping retained');
+  await expect(card.locator('.mapping-details')).toContainText('GlobalId comparison');
+  await expect(card.locator('.mapping-details')).not.toHaveAttribute('open', '');
+  await expect(card.locator('.change-review-row')).not.toContainText('Review:');
+  await expect(card.getByRole('button', {name:'Confirm restoration'})).toBeEnabled();
 });
 
-test('remap asset requires explicit selection and custom name decision', async ({ page }) => {
-  const fixture = await installMocks(page, true, { resolution: true, record: { verification_status: 'ITEMIT_DELETED' } });
-  await page.goto(base + 'asset-mapping.html'); await page.getByRole('button', { name: 'Refresh data' }).click();
-  await page.getByRole('button', { name: /Fixture: Display/ }).click();
-  await expect(page.getByLabel('Replacement itemit asset')).toBeHidden();
-  await page.getByRole('button', { name: 'Remap asset' }).click();
-  await expect(page.getByLabel('Replacement itemit asset')).toBeVisible();
-  await page.getByLabel('Resolution reason').fill('Replace removed item');
-  await page.getByLabel('Replacement itemit asset').selectOption('replacement-asset');
-  await page.getByLabel('Custom display name').selectOption('retain');
-  await expect(page.getByText(/Proposed display name:/)).toContainText('Fixture: Display');
-  page.once('dialog', dialog => dialog.accept()); await page.getByRole('button', { name: 'Confirm remap' }).click();
-  await expect(page.getByText('Mapping replaced and archived.')).toBeVisible();
-  expect(fixture.resolutions()[0].payload.replacement_itemit_item_id).toBe('replacement-asset');
-  expect(fixture.resolutions()[0].payload.display_name_policy).toBe('retain');
+test('combined restoration and room mismatch retains property comparisons', async ({ page }) => {
+  await installMocks(page, true, { record: { restored_sources:['ifc'], room_issue:'mismatch', detected_changes:[{source:'ifc', field:'ifc_name', type:'MODIFIED', previous:'Before', latest:'After'}], detected_sources:{ifc:{ifc_global_id:'fixture-guid'},itemit:{id:'fixture-asset',current_location:'White Box'}} } });
+  await page.goto(base + 'asset-mapping.html'); await page.locator('#change-review-view').click();
+  const card = page.locator('.change-review-card').first(); await card.locator('.change-review-row').click();
+  await expect(card).toContainText('IFC element restored'); await expect(card).toContainText('Location mismatch');
+  await expect(card.locator('.change-review-table')).toContainText('Before'); await expect(card.locator('.change-review-table')).toContainText('After');
+  await expect(card.getByRole('button', {name:'Resolve mapping'})).toBeVisible();
+  await expect(card.getByRole('button', {name:'Confirm restoration'})).toHaveCount(0);
 });
 
-test('remap IFC requires a selected room-model element', async ({ page }) => {
+test('property modifications retain the Verify changes action', async ({ page }) => {
+  const fixture = await installMocks(page, true);
+  await page.goto(base + 'asset-mapping.html');
+  await page.locator('#change-review-view').click();
+  await page.locator('.change-review-row').first().click();
+  await expect(page.getByRole('button', { name: 'Remap IFC element' })).toHaveCount(0);
+  page.once('dialog', dialog => dialog.accept());
+  await page.getByRole('button', { name: 'Verify changes' }).click();
+  await expect.poll(() => fixture.count()).toBe(1);
+});
+
+test('deleted IFC directs the exact mapping to Mapping Review without resolving it', async ({ page }) => {
   const fixture = await installMocks(page, true, { resolution: true, record: { verification_status: 'IFC_DELETED' } });
-  await page.goto(base + 'asset-mapping.html'); await expect(page.locator('#ifc-list .list-row').first()).toBeVisible();
-  await page.getByRole('button', { name: 'Refresh data' }).click(); await page.getByRole('button', { name: /Fixture: Display/ }).click();
-  await expect(page.getByLabel('Replacement model')).toBeHidden();
-  await expect(page.getByLabel('Replacement IFC element')).toBeHidden();
-  await page.getByRole('button', { name: 'Remap IFC element' }).click();
-  await expect(page.getByLabel('Replacement model')).toBeVisible();
-  await page.getByLabel('Resolution reason').fill('Replace missing element');
-  await page.getByLabel('Replacement IFC element').selectOption({ index: 1 });
-  await page.getByLabel('Custom display name').selectOption('regenerate');
-  page.once('dialog', dialog => dialog.accept()); await page.getByRole('button', { name: 'Confirm remap' }).click();
-  await expect(page.getByText('Mapping replaced and archived.')).toBeVisible();
-  expect(fixture.resolutions()[0].payload.replacement_model_key).not.toBe('building');
-  expect(fixture.resolutions()[0].payload.replacement_ifc_global_id).toBeTruthy();
-});
-
-test('unlink deleted IFC without selecting a replacement model', async ({ page }) => {
-  const fixture = await installMocks(page, true, { resolution: true, record: { verification_status: 'IFC_DELETED' } });
-  await page.goto(base + 'asset-mapping.html'); await page.getByRole('button', { name: 'Refresh data' }).click();
-  await page.getByRole('button', { name: /Fixture: Display/ }).click();
-  await expect(page.getByLabel('Replacement model')).toBeHidden();
-  await page.getByLabel('Resolution reason').fill('Element removed');
-  page.once('dialog', dialog => dialog.accept()); await page.getByRole('button', { name: 'Unlink mapping' }).click();
-  await expect(page.getByText('Mapping unlinked and archived.')).toBeVisible();
-  expect(fixture.resolutions()).toHaveLength(1);
-});
-
-test('stale resolution remains pending without an automatic retry', async ({ page }) => {
-  const fixture = await installMocks(page, true, { resolution: true, resolutionStale: true, record: { verification_status: 'BOTH_DELETED' } });
-  await page.goto(base + 'asset-mapping.html'); await page.getByRole('button', { name: 'Refresh data' }).click();
-  await page.getByRole('button', { name: /Fixture: Display/ }).click(); await page.getByLabel('Resolution reason').fill('Both deleted');
-  page.once('dialog', dialog => dialog.accept()); await page.getByRole('button', { name: 'Unlink mapping' }).click();
-  await expect(page.getByText(/mapping or sources changed/i)).toBeVisible(); expect(fixture.resolutions()).toHaveLength(1); expect(fixture.rows()).toHaveLength(1);
+  await page.goto(base + 'asset-mapping.html');
+  await page.locator('#change-review-view').click();
+  await page.locator('.change-review-row').first().click();
+  await expect(page.getByRole('button', { name: 'Verify changes' })).toHaveCount(0);
+  await expect(page.getByText('Manual resolution')).toHaveCount(0);
+  await expect(page.getByLabel('Resolution reason')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Resolve mapping' }).click();
+  await expect(page.locator('#mapping-review-view')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#unmap')).toBeVisible();
+  await expect(page.locator('#unmap')).toBeEnabled();
+  expect(fixture.resolutions()).toHaveLength(0);
 });
 
 test('internal display-name editing preserves whitespace and colons', async ({ page }) => {
@@ -545,20 +571,20 @@ test('display-name POST retains verified names immediately and after reload', as
 test('mock refresh shows outcome and reloads pending review count', async ({ page }) => {
   await installMocks(page, true, { refresh: true });
   await page.goto(base + 'asset-mapping.html');
-  await page.getByRole('button', { name: 'Refresh data' }).click();
+  await page.getByRole('button', { name: 'Retrieve all data' }).click();
   await expect(page.getByText(/Refresh: COMPLETED/)).toBeVisible();
   await expect(page.getByRole('region', { name: 'Change review' })).toBeVisible();
   await expect(page.getByText('1 change to review', { exact: true })).toBeVisible();
 });
 
-test('baseline-only records are excluded from the change count after refresh', async ({ page }) => {
+test('baseline-only records remain visible in the review count after refresh', async ({ page }) => {
   await installMocks(page, true, { missingCapability: true, twoBaselines: true, unmapped: true });
   await page.goto(base + 'asset-mapping.html');
   await page.locator('#ifc-list .list-row').first().click(); await page.locator('#asset-list .list-row').first().click();
   const selectedName = await page.locator('#ifc-card strong').first().innerText();
-  await page.getByRole('button', { name: 'Refresh data' }).click();
+  await page.getByRole('button', { name: 'Retrieve all data' }).click();
   await expect(page.getByRole('region', { name: 'Change review' })).toBeHidden();
-  await expect(page.locator('#change-review-count')).toHaveText('(0)');
+  await expect(page.locator('#change-review-count')).toHaveText('(2)');
   await expect(page.locator('#ifc-card strong').first()).toHaveText(selectedName);
 });
 
@@ -569,7 +595,7 @@ for (const scenario of ['unchanged', 'changed', 'deleted', 'failure', 'pending']
     await page.locator('#ifc-list .list-row').first().click(); await page.locator('#asset-list .list-row').first().click();
     const ifc = await page.locator('#ifc-card strong').first().innerText();
     await page.locator('#asset-query').fill('Asset');
-    await page.getByRole('button', { name: 'Refresh data' }).click();
+    await page.getByRole('button', { name: 'Retrieve all data' }).click();
     await expect(page.locator('#message')).toContainText(scenario === 'failure' ? 'failed' : 'Data refreshed successfully');
     if (scenario === 'pending') { await expect(page.getByRole('region', { name: 'Change review' })).toBeVisible(); await page.locator('#mapping-review-view').click(); }
     await expect(page.locator('#ifc-card strong').first()).toHaveText(ifc); await expect(page.locator('#asset-card')).toContainText('Asset');
@@ -577,7 +603,7 @@ for (const scenario of ['unchanged', 'changed', 'deleted', 'failure', 'pending']
     await expect(page.getByRole('region', { name: 'Change review' })).toBeHidden();
     if (scenario === 'changed') await expect(page.locator('#asset-card')).toContainText('new-serial');
     if (scenario === 'deleted') { await expect(page.locator('#asset-card')).toContainText('no longer available'); await expect(page.locator('#confirm')).toBeDisabled(); }
-    if (scenario === 'pending') { await page.getByRole('button', { name: 'Refresh data' }).click(); await expect(page.getByText('1 change to review', { exact: true })).toBeVisible(); }
+    if (scenario === 'pending') { await page.getByRole('button', { name: 'Retrieve all data' }).click(); await expect(page.getByText('1 change to review', { exact: true })).toBeVisible(); }
   });
 }
 
@@ -585,10 +611,10 @@ test('batch selection and normal review survive refresh and review later', async
   await installMocks(page, true, { refresh: true, unmapped: true }); await page.goto(base + 'asset-mapping.html');
   await page.locator('#batch-mode').click(); const first = page.locator('#ifc-list .list-row').first();
   await first.locator('input[type=checkbox]').check(); await first.click(); await page.locator('#asset-list .list-row').first().click(); await page.locator('#assign').click();
-  await expect(page.locator('#confirm')).toBeEnabled(); await page.getByRole('button', { name: 'Refresh data' }).click();
+  await expect(page.locator('#confirm')).toBeEnabled(); await page.getByRole('button', { name: 'Retrieve all data' }).click();
   await page.locator('#mapping-review-view').click();
   await expect(page.locator('#confirm')).toBeEnabled(); await expect(page.locator('#batch-mode')).toHaveClass(/active/);
-  await page.getByRole('button', { name: 'Refresh data' }).click(); await page.locator('.change-review-row').first().click(); await page.getByRole('button', { name: 'Review later' }).click();
+  await page.getByRole('button', { name: 'Retrieve all data' }).click(); await page.locator('.change-review-row').first().click(); await page.getByRole('button', { name: 'Review later' }).click();
   await page.locator('#mapping-review-view').click();
   await expect(page.locator('#batch-queue')).toBeVisible(); await expect(page.locator('#confirm')).toBeEnabled();
 });
@@ -597,7 +623,7 @@ test('Back to Mapping Review preserves the selected pair and pending record', as
   await installMocks(page, true, { unmapped: true }); await page.goto(base + 'asset-mapping.html');
   await page.locator('#ifc-list .list-row').first().click(); await page.locator('#asset-list .list-row').first().click();
   const name = await page.locator('#ifc-card strong').first().innerText();
-  await page.getByRole('button', { name: 'Refresh data' }).click(); await page.locator('.change-review-row').first().click();
+  await page.getByRole('button', { name: 'Retrieve all data' }).click(); await page.locator('.change-review-row').first().click();
   await expect(page.locator('.change-review-table .review-property-source').first()).toHaveText('IFC');
   const mappingDetails = page.locator('details.mapping-details');
   await expect(mappingDetails).not.toHaveAttribute('open');
@@ -606,7 +632,7 @@ test('Back to Mapping Review preserves the selected pair and pending record', as
   await expect(mappingDetails).toContainText('IFC GlobalId');
   await page.locator('#mapping-review-view').click();
   await expect(page.locator('#ifc-card strong').first()).toHaveText(name); await expect(page.locator('#asset-card')).toContainText('Asset');
-  await page.getByRole('button', { name: 'Refresh data' }).click(); await expect(page.getByText('1 change to review', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Retrieve all data' }).click(); await expect(page.getByText('1 change to review', { exact: true })).toBeVisible();
 });
 
 test('internal single mapping can be confirmed with mocked data', async ({ page }) => {
@@ -620,10 +646,54 @@ test('internal single mapping can be confirmed with mocked data', async ({ page 
   expect(fixture.created()[0].itemit_item_id).toBe('fixture-asset');
 });
 
+test('mapping cards keep identifiers in accessible expandable details', async ({ page }) => {
+  await installMocks(page, true, { unmapped: true });
+  await page.goto(base + 'asset-mapping.html');
+  await page.locator('#ifc-list .list-row').first().click();
+  await page.locator('#asset-list .list-row').first().click();
+  const ifc = page.locator('#ifc-card'), asset = page.locator('#asset-card');
+  await expect(ifc).toContainText('Selected IFC element');
+  await expect(asset).toContainText('Selected ItemIT asset');
+  await expect(ifc.locator('.record-identifier')).toHaveCount(0);
+  await expect(asset.locator('.record-identifier')).toHaveCount(0);
+  await expect(ifc.locator('.record-details')).toBeVisible(); await expect(asset.locator('.record-details')).toBeVisible();
+  await expect(ifc.getByRole('button', { name: 'Copy IFC GlobalId' })).toBeVisible();
+  await expect(asset.getByRole('button', { name: 'Copy ItemIT UUID' })).toBeVisible();
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async value => { window.__copiedId = value; } } }));
+  const ifcValue = await ifc.locator('.copy-field code').innerText();
+  await expect(ifc.getByRole('button', { name: 'Copy IFC GlobalId' })).toHaveAttribute('title', 'Copy IFC GlobalId');
+  await ifc.getByRole('button', { name: 'Copy IFC GlobalId' }).click();
+  expect(await page.evaluate(() => window.__copiedId)).toBe(ifcValue);
+  await expect(ifc.getByRole('button', { name: 'IFC GlobalId copied' })).toBeVisible();
+  await expect(ifc.getByRole('button', { name: 'Copy IFC GlobalId' })).toBeVisible({ timeout: 4000 });
+  await asset.getByRole('button', { name: 'Copy ItemIT UUID' }).click();
+  expect(await page.evaluate(() => window.__copiedId)).toBe('fixture-asset');
+  await expect(ifc).toContainText('Description');
+  await expect(asset).toContainText('Asset type');
+  await expect(ifc.getByText('Additional IFC information', { exact: true })).toBeVisible();
+  await expect(asset.getByText('Additional asset information', { exact: true })).toBeVisible();
+  await expect(ifc.locator('.ifc-property-groups details')).toHaveCount(0);
+  await expect(asset.locator('.additional-properties details')).toHaveCount(0);
+});
+
+test('change review copies full identifiers with inline feedback', async ({ page }) => {
+  await installMocks(page, true);
+  await page.goto(base + 'asset-mapping.html');
+  await page.locator('#change-review-view').click();
+  await page.getByRole('button', { name: /Fixture: Display/ }).click();
+  await page.getByText('Mapping details', { exact: true }).click();
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async value => { window.__copiedId = value; } } }));
+  const button = page.getByRole('button', { name: 'Copy IFC GlobalId' });
+  await expect(button.locator('..')).toHaveClass(/copy-field/);
+  await button.click();
+  expect(await page.evaluate(() => window.__copiedId)).toBe('fixture-guid');
+  await expect(page.getByRole('button', { name: 'IFC GlobalId copied' })).toBeVisible();
+});
+
 test('internal batch assignment remains available after review mode', async ({ page }) => {
   const fixture = await installMocks(page, true, { unmapped: true });
   await page.goto(base + 'asset-mapping.html');
-  await page.getByRole('button', { name: 'Refresh data' }).click(); await page.locator('#mapping-review-view').click();
+  await page.getByRole('button', { name: 'Retrieve all data' }).click(); await page.locator('#mapping-review-view').click();
   await page.locator('#batch-mode').click();
   const first = page.locator('#ifc-list .list-row').first(); await expect(first).toBeVisible();
   await first.locator('input[type=checkbox]').check();
@@ -726,6 +796,7 @@ test('batch previews proposals and replacements without assigning until requeste
   await expect(cards.nth(0)).not.toContainText('Serial · serial');
   await cards.nth(0).locator('summary').click();
   await expect(cards.nth(0).locator('details')).toContainText('replacement-asset');
+  await expect(cards.nth(0).getByRole('button', { name: 'Copy ItemIT UUID' }).locator('..')).toHaveClass(/copy-field/);
   await page.locator('#assign').click();
   await expect(page.locator('#batch-progress')).toHaveText('1 of 2 assigned');
   await expect(cards.nth(0).locator('.status-badge')).toHaveText('Assigned');
@@ -773,7 +844,7 @@ test('batch permits confirmation of an assigned subset', async ({ page }) => {
 
 test('stale revision requests renewed review without automatic retry', async ({ page }) => {
   const fixture = await installMocks(page, true, { stale: true });
-  await page.goto(base + 'asset-mapping.html'); await page.getByRole('button', { name: 'Refresh data' }).click();
+  await page.goto(base + 'asset-mapping.html'); await page.getByRole('button', { name: 'Retrieve all data' }).click();
   await page.getByRole('button', { name: /Fixture: Display/ }).click();
   page.once('dialog', dialog => dialog.accept()); await page.getByRole('button', { name: 'Verify changes' }).click();
   await expect(page.getByText(/source changed after this review opened/i)).toBeVisible();
@@ -783,20 +854,21 @@ test('stale revision requests renewed review without automatic retry', async ({ 
 for (const status of ['IFC_DELETED', 'ITEMIT_DELETED', 'UNABLE_TO_VERIFY']) {
   test(`${status} cannot be verified and review later preserves the record`, async ({ page }) => {
     const fixture = await installMocks(page, true, { record: { verification_status: status, unavailable_sources: status === 'UNABLE_TO_VERIFY' ? ['ifc'] : [] } });
-    await page.goto(base + 'asset-mapping.html'); await page.getByRole('button', { name: 'Refresh data' }).click();
+    await page.goto(base + 'asset-mapping.html'); await page.getByRole('button', { name: 'Retrieve all data' }).click();
     if (status === 'UNABLE_TO_VERIFY') {
-      await expect(page.getByRole('button', { name: 'Refresh data' })).toBeEnabled();
+      await expect(page.getByRole('button', { name: 'Retrieve all data' })).toBeEnabled();
       await page.locator('#change-review-view').click();
-      await expect(page.getByRole('button', { name: /Fixture: Display/ })).toContainText('Data unavailable');
+      await expect(page.getByRole('button', { name: /Fixture: Display/ })).toContainText('Source unavailable');
       await expect(page.locator('#change-review-count')).toHaveText('(1)');
       await page.getByRole('button', { name: /Fixture: Display/ }).click();
-      await expect(page.getByText(/Unable to retrieve:/)).toBeVisible();
+      await expect(page.getByText('Source data is unavailable. This does not mean it was deleted.')).toBeVisible();
       await expect(page.getByRole('button', { name: 'Verify changes' })).toBeDisabled();
       expect(fixture.rows()).toHaveLength(1);
       return;
     }
     await page.getByRole('button', { name: /Fixture: Display/ }).click();
-    await expect(page.getByRole('button', { name: 'Verify changes' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Verify changes' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Resolve mapping' })).toBeVisible();
     await page.getByRole('button', { name: 'Review later' }).click();
     await expect(page.getByText('Review saved for later.')).toBeVisible(); expect(fixture.rows()).toHaveLength(1);
   });
@@ -807,7 +879,7 @@ test('legacy baseline is established explicitly from Mapping Review', async ({ p
   await page.goto(base + 'asset-mapping.html'); await expect(page.locator('#asset-list .list-row').first()).toBeVisible(); await page.locator('#ifc-list .list-row').first().click();
   await expect(page.locator('#mapping-management')).toContainText('Initial review required');
   await expect(page.locator('#mapping-management')).toContainText('Current asset');
-  await expect(page.locator('#change-review-count')).toHaveText('(0)');
+  await expect(page.locator('#change-review-count')).toHaveText('(1)');
   page.once('dialog', dialog => dialog.accept()); await page.getByRole('button', { name: 'Establish baseline' }).click();
   await expect(page.getByText('Initial baseline established.')).toBeVisible();
 });
@@ -827,7 +899,7 @@ test('Mapping Review unmaps a confirmed relationship with reason and confirmatio
 test('internal review compares values, cancellation and confirmation persist', async ({ page }) => {
   const fixture = await installMocks(page, true);
   await page.goto(base + 'asset-mapping.html');
-  await page.getByRole('button', { name: 'Refresh data' }).click();
+  await page.getByRole('button', { name: 'Retrieve all data' }).click();
   await page.locator('[data-filter]').selectOption('modified');
   await page.locator('[data-search]').fill('fixture-guid');
   await page.getByRole('button', { name: /Fixture: Display/ }).click();
@@ -943,7 +1015,10 @@ test('confirmed Mapping Review keeps verified values until verification', async 
   await page.locator('#refresh-data').click(); await expect(page.locator('#refresh-data')).toBeEnabled();
   await page.locator('#mapping-review-view').click(); await page.locator('#ifc-list .list-row').first().click();
   await expect(page.locator('#ifc-card')).toContainText('Verified IFC'); await expect(page.locator('#asset-card')).toContainText('Verified item');
-  await page.locator('#ifc-card summary').click(); await expect(page.locator('#ifc-card')).toContainText('Verified description');
+  await page.locator('#ifc-card').getByText('Additional IFC information', { exact: true }).click(); await expect(page.locator('#ifc-card')).toContainText('Verified description');
+  await expect(page.locator('#ifc-card .ifc-property-groups')).toHaveCount(1);
+  await expect(page.locator('#ifc-card')).toContainText('Last-verified IFC information');
+  await expect(page.locator('#ifc-card')).toContainText('Current IFC information (not verified)');
   await page.locator('#change-review-view').click(); await page.getByRole('button', { name: /Custom mapping/ }).click();
   await expect(page.locator('.change-review-table')).toContainText('Latest description');
   page.once('dialog', dialog => dialog.accept()); await page.getByRole('button', { name: 'Verify changes' }).click();

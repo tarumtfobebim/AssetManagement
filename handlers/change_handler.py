@@ -9,6 +9,7 @@ from storage.database import (
     ensure_deletion_columns,
     insert_successful_sync,
 )
+from storage.database_config import asset_database_path, connect_sqlite
 
 
 def build_index(records, label):
@@ -56,11 +57,11 @@ def get_pending_removals(items, collections, db_path=DB_PATH):
     """
     new_item_ids = set(build_index(items, "Items"))
     new_collection_ids = set(build_index(collections, "Collections"))
-    db_path = Path(db_path)
+    db_path = asset_database_path(db_path)
     if not db_path.is_file():
         raise FileNotFoundError(f"Baseline database not found: {db_path}")
 
-    with closing(sqlite3.connect(db_path)) as conn, conn:
+    with closing(connect_sqlite(db_path)) as conn, conn:
         # Older databases may not yet have is_active.
         def active_ids(table):
             columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -93,7 +94,7 @@ def sync_snapshot(
     Caller MUST independently re-fetch all pages and confirm missing IDs
     before passing them in confirmed_removed_*_ids.
     """
-    db_path = Path(db_path)
+    db_path = asset_database_path(db_path)
     if not db_path.is_file():
         raise FileNotFoundError(
             "Baseline database not found. Run initialization first."
@@ -109,9 +110,8 @@ def sync_snapshot(
     detected_at = datetime.now(timezone.utc).isoformat()
     events = []
 
-    with closing(sqlite3.connect(db_path)) as conn, conn:
+    with closing(connect_sqlite(db_path)) as conn, conn:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("BEGIN IMMEDIATE")
         baseline = conn.execute(
             "SELECT value FROM sync_metadata "

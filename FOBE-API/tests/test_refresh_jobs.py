@@ -27,6 +27,37 @@ def test_success_runs_check_after_confirmed_sync(tmp_path):
     assert result['last_successful_itemit_sync'] == 'new' and stages == [True]
 
 
+@pytest.mark.parametrize('itemit_ok,ifc_ok', [(True, True), (True, False), (False, True), (False, False)])
+def test_independent_ifc_outcomes_reach_pinned_comparison(tmp_path, itemit_ok, ifc_ok):
+    times = iter(['old', 'new' if itemit_ok else 'old'])
+    seen = []
+    def ifc_sync():
+        if not ifc_ok: raise RuntimeError('private error must not be exposed')
+        return {'status': 'UNCHANGED', 'revision': 'a' * 64}
+    def compare(ok, stage, ifc):
+        seen.append((ok, ifc))
+        return {'warnings': []}
+    jobs = RefreshJobs(tmp_path, compare, lambda: next(times), runner=lambda *a, **kw: SimpleNamespace(returncode=0 if itemit_ok else 1), spawn_thread=False, ifc_sync=ifc_sync)
+    result = jobs.start()
+    assert seen[0][0] is itemit_ok
+    assert seen[0][1]['revision'] == ('a' * 64 if ifc_ok else None)
+    assert result['ifc_outcome']['status'] == ('UNCHANGED' if ifc_ok else 'FAILED')
+    assert result['itemit_outcome']['status'] == ('SUCCESS' if itemit_ok else 'FAILED')
+    assert result['comparison_outcome'] == 'SUCCESS'
+    assert result['status'] == ('COMPLETED' if itemit_ok and ifc_ok else 'FAILED' if not itemit_ok and not ifc_ok else 'PARTIALLY_COMPLETED')
+    assert 'private error' not in str(result)
+
+
+def test_successful_ifc_activation_is_preserved_if_comparison_fails(tmp_path):
+    times = iter(['old', 'new'])
+    def compare(*args): raise RuntimeError('Firestore unavailable')
+    jobs = RefreshJobs(tmp_path, compare, lambda: next(times), runner=lambda *a, **kw: SimpleNamespace(returncode=0), spawn_thread=False,
+                       ifc_sync=lambda: {'status': 'SUCCESS', 'revision': 'a' * 64})
+    result = jobs.start()
+    assert result['status'] == 'FAILED' and result['comparison_outcome'] == 'FAILED'
+    assert result['ifc_outcome'] == {'status': 'SUCCESS', 'revision': 'a' * 64}
+
+
 @pytest.mark.parametrize('runner', [lambda *a, **kw: SimpleNamespace(returncode=1), lambda *a, **kw: SimpleNamespace(returncode=75), lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired('sync', 1))])
 def test_failed_or_timed_out_sync_never_claims_success(tmp_path, runner):
     observed = []
@@ -177,3 +208,22 @@ def test_failed_source_never_supplies_deletion_evidence(monkeypatch, sync_ok, bu
     summary = api.refresh_check(sync_ok, lambda stage: None)
     assert summary['unavailable'] == 1
     assert calls[0][1]['itemit' if not sync_ok else 'ifc'] is False
+
+
+def test_profile_failure_does_not_report_complete_and_preserves_mapping_check(tmp_path):
+    times = iter(['old', 'new'])
+    seen = []
+    jobs = RefreshJobs(tmp_path, lambda ok,stage: seen.append(ok) or {'warnings': []}, lambda: next(times),
+        runner=lambda *args,**kwargs: SimpleNamespace(returncode=0), spawn_thread=False,
+        profile_status=lambda: {'status':'FAILED','attempted_at':'run','last_sync_started_at':'run'})
+    result = jobs.start()
+    assert result['status'] == 'PARTIALLY_COMPLETED'
+    assert result['profile_outcome']['status'] == 'FAILED' and seen == [True]
+    assert any('profile enrichment' in warning for warning in result['warnings'])
+
+def test_stale_profile_success_does_not_satisfy_current_sync(tmp_path):
+    times=iter(['old','new'])
+    jobs=RefreshJobs(tmp_path, lambda ok,stage: {'warnings': []}, lambda: next(times),
+        runner=lambda *args,**kwargs: SimpleNamespace(returncode=0), spawn_thread=False,
+        profile_status=lambda: {'status':'SUCCESS','attempted_at':'old','last_sync_started_at':'new'})
+    assert jobs.start()['profile_outcome']['status']=='FAILED'

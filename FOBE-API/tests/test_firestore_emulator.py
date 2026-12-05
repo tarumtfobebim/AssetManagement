@@ -13,13 +13,81 @@ import pytest
 from google.auth.credentials import AnonymousCredentials
 from google.cloud import firestore
 from firestore_mapping_store import FirestoreMappingStore, MappingStoreUnavailable, MappingAssetAssigned, StaleVerification, mapping_document_id, normalize_history
-from unmapped_change_store import UnmappedChangeStore
 
 pytestmark = pytest.mark.skipif(os.getenv('FOBE_RUN_FIRESTORE_EMULATOR') != '1', reason='Explicit isolated emulator opt-in required')
 
 
 def update_mapping_fixture(ref, changes):
     ref.update(FirestoreMappingStore._mapping_updates(ref.get().to_dict() or {}, changes))
+
+
+def test_sqlite_ifc_refresh_and_verification_use_pinned_revision(emulator, monkeypatch, tmp_path):
+    import json
+    import sqlite3
+    import ifcopenshell
+    import ifcopenshell.guid
+    import importlib.util
+    import sys
+    spec = importlib.util.spec_from_file_location('fobe_emulator_api', Path(__file__).resolve().parents[1] / 'main.py')
+    api = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, api)
+    spec.loader.exec_module(api)
+    from fastapi.testclient import TestClient
+    from ifc_sync import IfcSynchronizer
+    from sqlite_ifc_provider import SqliteIfcProvider
+    from refresh_jobs import RefreshJobs
+    from types import SimpleNamespace
+
+    monkeypatch.setenv('FIRESTORE_EMULATOR_HOST', emulator)
+    monkeypatch.setenv('FOBE_ENABLE_MAPPING_WRITES', 'true')
+    source = tmp_path / 'source'; source.mkdir()
+    model = ifcopenshell.file(schema='IFC4'); guid = ifcopenshell.guid.new()
+    wall = model.create_entity('IfcWall', GlobalId=guid, Name='Before')
+    source_file = source / 'Lab Room.ifc'; model.write(str(source_file))
+    sync = IfcSynchronizer(tmp_path / 'ifc.db', source); first = sync.synchronize()['revision']
+    monkeypatch.setenv('FOBE_IFC_SYNC_DB', str(sync.inventory.path))
+    monkeypatch.setattr(api, 'IFC_INDEX_STORE', SqliteIfcProvider(sync.inventory))
+    db = tmp_path / 'asset.db'
+    with sqlite3.connect(db) as conn:
+        conn.executescript('''CREATE TABLE items(id TEXT,name TEXT,raw_json TEXT,is_active INTEGER);
+            CREATE TABLE item_locations(item_id TEXT,location TEXT);
+            CREATE TABLE collections(id TEXT,name TEXT); CREATE TABLE item_collections(item_id TEXT,collection_id TEXT,source TEXT);
+            CREATE TABLE sync_runs(started_at TEXT,completed_at TEXT,status TEXT,process_completed_at TEXT);
+            CREATE TABLE change_events(id INTEGER,event_type TEXT,entity_id TEXT,previous_value TEXT,new_value TEXT,detected_at TEXT,sync_started_at TEXT);''')
+        conn.execute('INSERT INTO items VALUES(?,?,?,?)', ('fixture', 'Asset', json.dumps({'id':'fixture','name':'Asset'}), 1))
+        conn.execute('INSERT INTO item_locations VALUES(?,?)', ('fixture', 'Lab Room'))
+        conn.execute("INSERT INTO sync_runs VALUES('2026-01-01','2026-01-01','SUCCESS','2026-01-01')")
+    monkeypatch.setattr(api, 'DATABASE_PATH', db)
+    client = firestore.Client(project='demo-fobe-isolated', credentials=AnonymousCredentials())
+    store = FirestoreMappingStore(client=client)
+    monkeypatch.setattr(api, 'mapping_store', lambda: store)
+    before, available = api.source_snapshots('Lab Room', guid, 'fixture', api.sqlite_ifc_bundle(first))
+    assert all(available.values())
+    store.create({'model_key':'Lab Room','ifc_global_id':guid,'itemit_item_id':'fixture', 'verified_snapshots':before})
+    wall.Name = 'After'; model.write(str(source_file))
+    timestamps = iter(['old', 'new'])
+    jobs = RefreshJobs(tmp_path, api.refresh_check, lambda: next(timestamps), spawn_thread=False,
+                       runner=lambda *args, **kwargs: SimpleNamespace(returncode=0), ifc_sync=sync.synchronize)
+    job = jobs.start()
+    assert job['status'] == 'COMPLETED' and job['itemit_outcome']['status'] == 'SUCCESS' and job['warnings'] == []
+    second = job['ifc_outcome']['revision']; result = job['summary']
+    assert result['ifc_revision'] == second and result['modified'] == 1
+    pending = store.get('Lab Room', guid)
+    assert pending['verified_snapshots']['ifc']['ifc_name'] == 'Before'
+    assert pending['detected_sources']['ifc']['ifc_name'] == 'After'
+    failed = api.refresh_check(True, lambda stage: None, {'status':'FAILED', 'revision':None})
+    assert failed['ifc_revision'] is None
+    assert store.get('Lab Room', guid)['verification_status'] == 'PENDING_VERIFICATION'
+    again = api.refresh_check(True, lambda stage: None, {'status':'UNCHANGED', 'revision':second})
+    assert again['modified'] == 1
+    pending = store.get('Lab Room', guid)
+    response = TestClient(api.app).post('/mappings/verify', headers={'X-IFC-Revision': second}, json={'model_key':'Lab Room', 'ifc_global_id':guid, 'source_revision':pending['source_revision']})
+    assert response.status_code == 200, response.text
+    assert store.get('Lab Room', guid)['verified_snapshots']['ifc']['ifc_name'] == 'After'
+    model.create_entity('IfcWall', GlobalId=ifcopenshell.guid.new(), Name='Other')
+    model.remove(wall); model.write(str(source_file)); third = sync.synchronize()['revision']
+    deleted = api.refresh_check(True, lambda stage: None, {'status':'SUCCESS', 'revision':third})
+    assert deleted['deleted'] == 1 and store.get('Lab Room', guid)['verification_status'] == 'IFC_DELETED'
 
 
 @pytest.fixture(scope='module')
@@ -124,36 +192,6 @@ def test_general_unlink_archives_and_releases_both_identities(emulator, monkeypa
     assert recreated['mapping_lifecycle_id'] != original['mapping_lifecycle_id']
     with pytest.raises(StaleVerification): store.resolve_mapping(**{**args, 'operation_id': 'new-' + guid})
 
-
-def test_refresh_reconciles_concurrent_creation_and_unlink(emulator, monkeypatch, tmp_path):
-    monkeypatch.setenv('FIRESTORE_EMULATOR_HOST', emulator)
-    client = firestore.Client(project='demo-fobe-isolated', credentials=AnonymousCredentials())
-    store = FirestoreMappingStore(client=client)
-    monitor = UnmappedChangeStore(tmp_path / 'monitor.db', tmp_path / 'source.db')
-    guid = uuid.uuid4().hex; item = 'concurrent-' + guid
-    def bundle(revision, name):
-        return {'revision': revision, 'models': {'black': [{'ifc_global_id': guid, 'ifc_name': name}]}}
-    monitor.process_ifc(bundle('one', 'old'), set())
-    monitor.process_ifc(bundle('two', 'new'), set())
-    read_done, completed = threading.Event(), threading.Event()
-    def refresh():
-        observed_at = datetime.now(timezone.utc).isoformat()
-        stale_membership = {(row['model_key'], row['ifc_global_id']) for row in store.list()}
-        read_done.set(); assert completed.wait(10)
-        monitor.process_ifc(bundle('three', 'during mapping'), stale_membership, observed_at=observed_at)
-        monitor.reconcile_archives(store.list_history())
-        return monitor.current(set(), set())
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        future = pool.submit(refresh)
-        assert read_done.wait(10)
-        row = store.create({'model_key': 'black', 'ifc_global_id': guid, 'itemit_item_id': item, 'verification_status': 'PENDING_VERIFICATION', 'verified_snapshots': {'ifc': {'name': 'ifc'}, 'itemit': {'name': 'asset'}}})
-        result = store.resolve_mapping(model_key='black', ifc_global_id=guid, revision=None, expected_version=0, expected_lifecycle=row['mapping_lifecycle_id'], reason='test', operation_id='race-' + guid, fingerprint='test')
-        completed.set()
-        current = future.result(timeout=10)
-    assert not any(entry['source_identity'] == guid for entry in current)
-    history = normalize_history(client.collection('ifc_item_mapping_history').document(result['history_id']).get().to_dict())
-    assert history['pending_review_outcome'] == 'CLOSED_BY_UNMAPPING'
-    assert history['original_mapping']['verified_snapshots']['ifc']['name'] == 'ifc'
 
 
 def test_mixed_schema_queries_and_reservations(emulator, monkeypatch):
@@ -403,3 +441,29 @@ def test_normal_creation_and_remap_compete_for_same_reservation(emulator, monkey
     if outcomes == ['contention', 'contention']:
         time.sleep(1); assert isinstance(attempt(create), dict)
     assert len(store.list(model_key='research', itemit_item_id=item)) == 1
+
+
+def test_scheduled_coordinator_records_firestore_mapping_change(emulator, monkeypatch, tmp_path):
+    from refresh_jobs import RefreshJobs, RefreshBusy
+    from storage.coordinated_refresh import read_occurrence
+    from types import SimpleNamespace
+    import sqlite3
+    monkeypatch.setenv('FIRESTORE_EMULATOR_HOST', emulator)
+    client = firestore.Client(project='demo-fobe-scheduled', credentials=AnonymousCredentials())
+    store = FirestoreMappingStore(client=client)
+    guid = uuid.uuid4().hex
+    before = {'ifc': {'ifc_name':'Before'}, 'itemit': {'name':'Asset'}}
+    store.create({'model_key':'Lab','ifc_global_id':guid,'itemit_item_id':'asset-'+guid,'verified_snapshots':before})
+    (tmp_path/'data').mkdir(); sqlite3.connect(tmp_path/'data'/'asset_sync.db').close()
+    moments=iter(['old','new']);calls=[]
+    def compare(ok, stage, ifc):
+        assert ok and ifc['status']=='SUCCESS'
+        row=store.get('Lab',guid)
+        result=store.check_verification('Lab',guid,{'ifc':{'ifc_name':'After'},'itemit':{'name':'Asset'}},{'ifc':True,'itemit':True},row.get('verification_version',0))
+        return {'warnings':[], 'status':result['verification_status']}
+    jobs=RefreshJobs(tmp_path,compare,lambda:next(moments),runner=lambda *a,**k:SimpleNamespace(returncode=0),spawn_thread=False,ifc_sync=lambda:{'status':'SUCCESS','revision':'a'*64},fragment_sync=lambda rev:calls.append(rev) or {'status':'SUCCESS'})
+    due='2026-11-30T04:00:00+08:00'; outcome=jobs.start(scheduled_due=due)
+    assert outcome['status']=='COMPLETED' and calls==['a'*64]
+    assert read_occurrence(tmp_path/'data'/'asset_sync.db',due)['status']=='COMPLETED'
+    assert store.get('Lab',guid)['verification_status']=='PENDING_VERIFICATION'
+    with pytest.raises(RefreshBusy):jobs.start(scheduled_due=due)

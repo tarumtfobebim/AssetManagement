@@ -1,5 +1,7 @@
 const { test, expect } = require('@playwright/test');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
+const os = require('node:os');
+const crypto = require('node:crypto');
 const net = require('node:net');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -92,15 +94,49 @@ test('export waits without duplicate requests and rejects invalid workbook bytes
   expect(requests).toBe(1);
 });
 
+// Copy the IFC database before reading it; all browser API responses below are isolated mocks.
+async function installIfcFixture(page, extra = () => []) {
+  const root = path.resolve(__dirname, '../..');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fobe-viewer-fixture-'));
+  const db = path.join(dir, 'ifc.db');
+  const script = `import sqlite3,sys,json
+sys.path.insert(0,sys.argv[1]+'/FOBE-API')
+from ifc_sync import IfcInventory
+s=sqlite3.connect('file:'+sys.argv[1].replace(chr(92),'/')+'/data/ifc_sync.db?mode=ro',uri=True);d=sqlite3.connect(sys.argv[2]);s.backup(d);d.close();s.close()
+i=IfcInventory(sys.argv[2]);r=i.active_revision();models=i.models(r);print(json.dumps({'revision':r,'models':models,'indexes':{m['model_key']:i.index(m['model_key'],r) for m in models}}))`;
+  const result = spawnSync(path.join(root, '.venv/Scripts/python.exe'), ['-c', script, root, db], { encoding: 'utf8', maxBuffer: 20*1024*1024 });
+  if (result.status !== 0) throw new Error(`Unable to create isolated IFC fixture: ${result.stderr}`);
+  const data = JSON.parse(result.stdout), revision = data.revision;
+  const models = data.models.map(m => ({modelKey:m.model_key,sourceFile:m.source_file,sourceSha256:m.source_sha256,elementCount:m.element_count}));
+  await page.route('**/api/**', async route => {
+    const u = new URL(route.request().url()), p = decodeURIComponent(u.pathname.replace(/^\/api/, ''));
+    if (p === '/ifc/revisions/active') return route.fulfill({json:{revision,models,lastSuccessfulSync:'2026-01-01T00:00:00Z'}});
+    if (p === '/ifc/sync-status') return route.fulfill({json:{activeRevision:revision,lastAttempt:{status:'SUCCESS'}}});
+    const match = p.match(/^\/ifc\/revisions\/[^/]+\/models\/([^/]+)(?:\/fragment(\/metadata)?)?$/);
+    if (match) {
+      const model=models.find(m=>m.modelKey===match[1]); if(!model)return route.fulfill({status:404});
+      if (!p.includes('/fragment')) return route.fulfill({json:data.indexes[model.modelKey]});
+      const bytes=fs.readFileSync(path.join(root,'fragment-source',model.sourceFile.replace(/\.ifc$/i,'.frag')));
+      const hash=crypto.createHash('sha256').update(bytes).digest('hex');
+      if (match[2]) return route.fulfill({json:{revision,modelKey:model.modelKey,version:hash,fragmentSha256:hash,ifcSourceSha256:model.sourceSha256,size:bytes.length,available:true,associationStatus:'UNVERIFIED',attemptStatus:'SUCCESS'}});
+      if(u.searchParams.get('version')!==hash)return route.fulfill({status:404});
+      return route.fulfill({contentType:'application/octet-stream',body:bytes});
+    }
+    return route.fulfill({json:extra(p)});
+  });
+  return {data, cleanup:()=>fs.rmSync(dir,{recursive:true,force:true})};
+}
+
 test('actual building and room fragments load with isolated API data', async ({ page }) => {
   test.setTimeout(90000);
-  await page.route('**/api/**', route => route.fulfill({ json: [] }));
+  const fixture = await installIfcFixture(page);
   await page.goto(base);
-  await expect(page.locator('#model-status')).toContainText('Building Overview ready', { timeout: 60000 });
+  await expect(page.locator('#model-status')).toContainText('building ready', { timeout: 60000 });
   await expect(page.locator('#viewer canvas')).toBeVisible();
-  await page.locator('#model-select').evaluate(el => { el.value = 'black'; el.dispatchEvent(new Event('change', { bubbles: true })); });
-  await expect(page.locator('#model-status')).toContainText('Black Room ready', { timeout: 60000 });
-  await expect(page.locator('#active-model')).toHaveText('Black Room');
+  await page.locator('#model-select').evaluate(el => { el.value = 'black-room'; el.dispatchEvent(new Event('change', { bubbles: true })); });
+  await expect(page.locator('#model-status')).toContainText('black-room ready', { timeout: 60000 });
+  await expect(page.locator('#active-model')).toHaveText('black-room');
+  fixture.cleanup();
 });
 
 test('mapping results uses the saved name even when it matches the itemit asset', async ({ page }) => {
@@ -115,6 +151,7 @@ test('mapping results uses the saved name even when it matches the itemit asset'
   const card = page.locator('.mapping-row').first();
   await expect(card).toBeVisible({ timeout: 60000 });
   await expect(card.locator('.mapping-summary strong')).toHaveText('Saved asset');
+  await expect(card.getByText('Additional asset information')).toHaveCount(0);
 });
 
 test('actual viewer loads fragments and locates a mapped element', async ({ page }) => {
@@ -126,30 +163,30 @@ test('actual viewer loads fragments and locates a mapped element', async ({ page
       if (detail) focusEvents.push(detail);
     }
   });
-  const index = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../public/ifc-index/black.index.json')));
-  const element = index.elements.find(item => item.identity?.globalId === '3yLFY3ub1ABgY8qqtQDlg8');
-  expect(element).toBeTruthy();
-  const guid = element.identity.globalId;
-  await page.route('**/internal-access.json', route => route.fulfill({ status: 200, contentType: 'application/json', body: '{"mode":"internal"}' }));
-  await page.route('**/api/**', route => {
-    const p = new URL(route.request().url()).pathname;
-    const result = p.endsWith('/mappings') ? [{ model_key: 'black', ifc_global_id: guid, itemit_item_id: 'fixture', mapping_status: 'CONFIRMED', display_name: 'Fixture mapping', verification_health: 'REVIEW_REQUIRED', itemit_verified_available: true, itemit_name: 'Verified asset', itemit_serial: 'SER-1', itemit_current_location: 'Black Box, D108C' }] : p.endsWith('/verification-capability') ? { can_verify: true } : p.endsWith('/assets') ? [{ id: 'fixture', name: 'Fixture asset' }] : [];
-    return route.fulfill({ json: result });
-  });
+  const guid = '0j8u2pCgP4OBxLnXOpjcMu';
+  const fixture = await installIfcFixture(page, p => p.endsWith('/mappings') ? [{ model_key: 'black-room', ifc_global_id: guid, itemit_item_id: 'fixture', mapping_status: 'CONFIRMED', display_name: 'Fixture mapping', verification_health: 'REVIEW_REQUIRED', itemit_verified_available: true, itemit_name: 'Verified asset', itemit_serial: 'SER-1', itemit_current_location: 'Black Box, D108C' }] : p.endsWith('/verification-capability') ? { can_verify: true } : p.endsWith('/assets') ? [{ id: 'fixture', name: 'Fixture asset' }] : []);
   await page.goto(base);
-  await expect(page.locator('#model-status')).toContainText('Building Overview ready', { timeout: 60000 });
+  await expect(page.locator('#model-status')).toContainText('building ready', { timeout: 60000 });
   await expect(page.locator('#viewer canvas')).toBeVisible();
   await expect(page.getByText('Fixture mapping').first()).toBeVisible();
   await page.getByRole('button', { name: /Locate in 3D/ }).first().click();
-  await expect(page.locator('#active-model')).toHaveText('Black Room', { timeout: 30000 });
+  await expect(page.locator('#active-model')).toHaveText('black-room', { timeout: 30000 });
   await expect(page.locator('#asset-selection')).toContainText(guid, { timeout: 30000 });
-  await expect(page.locator('#asset-selection')).toContainText('Confirmed');
+  await expect(page.locator('#asset-selection')).toContainText('Mapped');
   await expect(page.locator('#asset-selection')).toContainText('Fixture mapping');
   await expect(page.locator('#asset-selection')).toContainText('Verified asset');
   await expect(page.locator('#asset-selection')).toContainText('SER-1');
   await expect(page.locator('#asset-selection')).toContainText('Black Box, D108C');
-  await expect.poll(() => focusEvents.some(event => event.event === 'focused' && event.focusSuccess && event.modelKey === 'black' && event.ifcGlobalId === guid)).toBe(true);
+  await expect(page.locator('#asset-selection').getByText('Additional IFC information')).toHaveCount(0);
+  await expect(page.locator('#asset-selection')).toContainText('Description');
+  await expect(page.locator('#asset-selection')).toContainText('Object type');
+  await expect(page.locator('#asset-selection')).toContainText('Tag');
+  await expect(page.locator('#asset-selection').getByRole('button', { name: 'Copy IFC GlobalId' })).toBeVisible();
+  await expect(page.locator('#asset-selection').getByRole('button', { name: 'Copy IFC GlobalId' }).locator('..')).toHaveClass(/copy-field/);
+  await expect(page.locator('#asset-selection').getByRole('button', { name: 'Copy ItemIT UUID' }).locator('..')).toHaveClass(/copy-field/);
+  await expect.poll(() => focusEvents.some(event => event.event === 'focused' && event.focusSuccess && event.modelKey === 'black-room' && event.ifcGlobalId === guid)).toBe(true);
   await expect.poll(() => focusEvents.some(event => event.event === 'highlighted' && event.highlightSuccess && event.ifcGlobalId === guid)).toBe(true);
   await expect(page.locator('#asset-selection')).not.toContainText('Verification');
   await expect(page.getByRole('button', { name: 'View mapping', exact: true })).toBeVisible();
+  fixture.cleanup();
 });

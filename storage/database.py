@@ -4,7 +4,10 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-DB_PATH = Path("data/asset_sync.db")
+from storage.asset_schema import mark_fresh_schema_current
+from storage.database_config import asset_database_path, connect_sqlite
+
+DB_PATH = asset_database_path()
 
 
 def ensure_sync_run_table(conn):
@@ -30,7 +33,7 @@ def record_successful_sync(
     db_path=DB_PATH,
 ):
     """Record a successful completed run after all snapshot writes commit."""
-    with closing(sqlite3.connect(db_path)) as conn, conn:
+    with closing(connect_sqlite(db_path)) as conn, conn:
         ensure_sync_run_table(conn)
         conn.execute(
             """
@@ -72,10 +75,10 @@ def insert_successful_sync(
 
 def last_successful_run(db_path=DB_PATH):
     """Return the latest successful run, or ``None`` before initialization."""
-    db_path = Path(db_path)
+    db_path = asset_database_path(db_path)
     if not db_path.exists():
         return None
-    with closing(sqlite3.connect(db_path)) as conn:
+    with closing(connect_sqlite(db_path)) as conn:
         ensure_sync_run_table(conn)
         return conn.execute(
             "SELECT * FROM sync_runs WHERE status = 'SUCCESS' "
@@ -89,8 +92,8 @@ def latest_completed_sync(db_path=DB_PATH, *, now=None):
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         raise ValueError('Current time must be timezone-aware')
-    path = Path(db_path).resolve()
-    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as conn:
+    path = asset_database_path(db_path)
+    with closing(connect_sqlite(path, readonly=True, timeout=5)) as conn:
         columns = {row[1] for row in conn.execute('PRAGMA table_info(sync_runs)')}
         if not columns or 'process_completed_at' not in columns:
             return None  # Legacy/empty history has no trustworthy completion marker.
@@ -112,35 +115,12 @@ def latest_completed_sync(db_path=DB_PATH, *, now=None):
 
 def mark_sync_process_completed(started_at, db_path=DB_PATH):
     """Mark the existing transactional success record after the full run returns."""
-    with closing(sqlite3.connect(db_path)) as conn, conn:
+    with closing(connect_sqlite(db_path)) as conn, conn:
         conn.execute('BEGIN IMMEDIATE')
         ensure_sync_run_table(conn)
         columns = {row[1] for row in conn.execute('PRAGMA table_info(sync_runs)')}
         if 'process_completed_at' not in columns:
             conn.execute('ALTER TABLE sync_runs ADD COLUMN process_completed_at TEXT')
-        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if {'items', 'item_locations'} <= tables:
-            conn.execute('''CREATE TABLE IF NOT EXISTS completed_itemit_observations (
-                sync_started_at TEXT NOT NULL, item_id TEXT NOT NULL, snapshot_json TEXT NOT NULL,
-                PRIMARY KEY(sync_started_at, item_id))''')
-            conn.execute('''CREATE TABLE IF NOT EXISTS completed_itemit_checkpoints (
-                sync_started_at TEXT PRIMARY KEY, max_event_id INTEGER NOT NULL)''')
-            for item_id, raw, active, location in conn.execute('''SELECT i.id,i.raw_json,i.is_active,l.location
-                    FROM items i LEFT JOIN item_locations l ON l.item_id=i.id''').fetchall():
-                item = json.loads(raw)
-                snapshot = {key: item.get(key) for key in ('name', 'serial', 'description', 'type', 'archived')}
-                snapshot['description'] = item.get('description') or ''
-                snapshot['archived'] = bool(item.get('archived', False))
-                snapshot['current_location'] = location
-                snapshot['is_active'] = bool(active)
-                if 'item_collection_monitor_snapshots' in tables:
-                    membership = conn.execute('SELECT snapshot_json FROM item_collection_monitor_snapshots WHERE sync_started_at=? AND item_id=?', (started_at, item_id)).fetchone()
-                    if membership is not None:
-                        snapshot['collection_memberships'] = json.loads(membership[0])
-                conn.execute('INSERT OR REPLACE INTO completed_itemit_observations VALUES (?,?,?)',
-                             (started_at, item_id, json.dumps(snapshot, sort_keys=True)))
-            maximum = conn.execute('SELECT COALESCE(MAX(id),0) FROM change_events').fetchone()[0] if 'change_events' in tables else 0
-            conn.execute('INSERT OR REPLACE INTO completed_itemit_checkpoints VALUES (?,?)', (started_at, maximum))
         cursor = conn.execute(
             "UPDATE sync_runs SET process_completed_at = ? WHERE started_at = ? AND status = 'SUCCESS'",
             (datetime.now(timezone.utc).isoformat(), started_at),
@@ -188,8 +168,7 @@ def save_initial_baseline(items, collections, current_locations, run_started_at=
 
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-    with closing(sqlite3.connect(DB_PATH)) as conn, conn:
-        conn.execute("PRAGMA foreign_keys = ON")
+    with closing(connect_sqlite(DB_PATH)) as conn, conn:
 
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS items (
@@ -236,6 +215,7 @@ def save_initial_baseline(items, collections, current_locations, run_started_at=
         from handlers.collection_membership_sync import ensure_table
         ensure_table(conn)
         ensure_sync_run_table(conn)
+        mark_fresh_schema_current(conn)
 
         # Also upgrades older baselines that predate is_active.
         ensure_deletion_columns(conn)

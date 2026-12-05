@@ -27,14 +27,18 @@ from urllib.request import Request, urlopen
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from dotenv import load_dotenv
-
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from dotenv import load_dotenv
+from storage.database_config import asset_database_path
+
 LOGS = ROOT / 'logs'
 STATE = LOGS / 'service-manager-status.json'
 STOP = LOGS / 'service-manager.stop'
 LOCK = LOGS / 'service-manager.lock'
-DB = ROOT / 'data' / 'asset_sync.db'
+DB = asset_database_path()
 PYTHON = ROOT / '.venv' / 'Scripts' / 'python.exe'
 API = ROOT / 'FOBE-API' / 'scripts' / 'start_api.py'
 WATCHER = ROOT / 'scripts' / 'watch-tunnel.cjs'
@@ -204,16 +208,70 @@ def pipe_output(name, stream):
     stream.close()
 
 
+def backend_refresh_active(url):
+    from urllib.request import build_opener, ProxyHandler
+    try:
+        with build_opener(ProxyHandler({})).open(url, timeout=5) as response:
+            value = json.load(response).get('refresh_active')
+            return value if isinstance(value, bool) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def request_coordinated_refresh(base_url, due=None, *, timeout_seconds=3600):
+    """Submit to the supervised backend; fragment validation stays in that process."""
+    from urllib.error import HTTPError, URLError
+    from urllib.request import build_opener, ProxyHandler
+    headers = {'Content-Type': 'application/json'}
+    if due: headers['X-Scheduled-Due'] = due
+    opener = build_opener(ProxyHandler({}))
+    try:
+        request = Request(base_url + '/sync/refresh', data=b'{}', headers=headers, method='POST')
+        with opener.open(request, timeout=10) as response: job = json.load(response)
+    except HTTPError as error:
+        return 75 if error.code == 409 else 1
+    except (OSError, ValueError):
+        return 1
+    job_id = job.get('job_id')
+    if not job_id: return 1
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            with opener.open(base_url + '/sync/refresh/' + quote(job_id, safe=''), timeout=10) as response:
+                result = json.load(response)
+            if result.get('status') == 'COMPLETED': return 0
+            if result.get('status') in ('FAILED', 'PARTIALLY_COMPLETED'): return 1
+        except (OSError, ValueError):
+            return 1
+        time.sleep(2)
+    return 1
+
+def coordinated_schedule(db, now):
+    from storage.coordinated_refresh import read_occurrence, MAX_ATTEMPTS
+    due, upcoming = due_times(now); value = read_occurrence(db, due.isoformat())
+    state = value or {}
+    retry_at = state.get('next_retry_at')
+    ready = not retry_at or datetime.fromisoformat(retry_at) <= now.astimezone(timezone.utc)
+    return {'latest_due': due.isoformat(), 'next_due': upcoming.isoformat(),
+            'satisfied': state.get('status') == 'COMPLETED', 'attempts': state.get('attempts', 0),
+            'retry_ready': ready and state.get('attempts', 0) < MAX_ATTEMPTS, 'last_status': state.get('status')}
+
+
 def run():
     configure_log(); load_dotenv(ROOT / '.env', override=False)
+    global DB
+    if os.getenv('FOBE_ASSET_DB'):
+        DB = asset_database_path()
     if not PYTHON.is_file() or not (ROOT / '.env').is_file():
         logging.error('Virtual environment or root .env is missing.'); return 2
     sys.path.insert(0, str(ROOT))
     from storage.run_lock import owner_is_stale
     node = node_executable()
     host = os.getenv('FOBE_API_HOST', '127.0.0.1'); port = int(os.getenv('FOBE_API_PORT', '8001'))
-    api_url = f'http://{host}:{port}/health'
+    api_base = f'http://{host}:{port}'
+    api_url = api_base + '/health'
     flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    sync_result = {}
     children = {}; failures = {'api': 0, 'watcher': 0}; retry_at = {'api': 0., 'watcher': 0.}; sync_retry = 0.; sync_failures = 0; sync = None
     with InstanceLock(LOCK):
         STOP.unlink(missing_ok=True)
@@ -222,7 +280,7 @@ def run():
         try:
             while True:
                 now = datetime.now(timezone.utc); mono = time.monotonic()
-                try: completed = latest_completed(DB, now); schedule = schedule_status(now, completed)
+                try: schedule = coordinated_schedule(DB, now)
                 except (sqlite3.Error, OSError) as error:
                     schedule = {'error': str(error), 'satisfied': None}; logging.error('Cannot read synchronization history: %s', error)
                 for name in ('api', 'watcher'):
@@ -245,27 +303,23 @@ def run():
                         logging.info('Started %s process %s.', name, child.pid)
                     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                         failures[name] += 1; retry_at[name] = mono + min(300, 5 * 2 ** min(failures[name], 6)); logging.warning('%s unavailable: %s', name, error)
-                if sync and sync.poll() is not None:
-                    code = sync.returncode; sync = None
-                    if code not in (0, 76): sync_failures += 1; sync_retry = mono + min(3600, 60 * 2 ** min(sync_failures - 1, 6))
+                if sync and not sync.is_alive():
+                    code = sync_result.get('code', 1); sync = None
+                    if code not in (0, 75): sync_failures += 1; sync_retry = mono + min(3600, 60 * 2 ** min(sync_failures - 1, 6))
                     else: sync_failures = 0; sync_retry = mono + 60
-                    logging.info('Scheduled synchronizer exited %s (%s); completion history will be checked.', code, 'already satisfied' if code == 76 else 'completed' if code == 0 else 'busy' if code == 75 else 'failed')
-                if not STOP.exists() and sync is None and schedule.get('satisfied') is False and mono >= sync_retry:
-                    lock_path = ROOT / 'data' / 'asset_sync.lock'
-                    if lock_path.exists():
-                        try: safe_to_start = owner_is_stale(lock_path.read_text(encoding='utf-8'))
-                        except OSError: safe_to_start = False
-                        if not safe_to_start:
-                            logging.info('Waiting for an existing or uncertain synchronization lock.'); sync_retry = mono + 60
-                            time.sleep(1); continue
-                    try:
-                        sync = subprocess.Popen([os.environ.get('COMSPEC', 'cmd.exe'), '/c', str(SYNC), '--scheduled-due', schedule['latest_due']], cwd=str(ROOT), creationflags=flags)
-                        logging.info('Started due synchronization for %s.', schedule['latest_due'])
-                    except OSError as error:
-                        sync_retry = mono + 300; logging.error('Unable to start synchronization: %s', error)
-                atomic_status({'pid': os.getpid(), 'process_start': __import__('storage.run_lock', fromlist=['process_identity']).process_identity(os.getpid())[1], 'updated_at': now.isoformat(), 'services': {name: {'pid': child.pid, 'process_start': __import__('storage.run_lock', fromlist=['process_identity']).process_identity(child.pid)[1]} for name, child in children.items()}, 'api_healthy': health(api_url), 'sync_pid': sync.pid if sync else None, 'schedule': schedule})
+                    logging.info('Coordinated scheduled refresh returned %s.', code)
+                if not STOP.exists() and sync is None and schedule.get('satisfied') is False and schedule.get('retry_ready') and mono >= sync_retry and health(api_url):
+                    due = schedule['latest_due']
+                    def run_scheduled(occurrence=due):
+                        sync_result['code'] = request_coordinated_refresh(api_base, occurrence)
+                    sync_result.clear()
+                    sync = threading.Thread(target=run_scheduled, name='scheduled-refresh', daemon=True)
+                    sync.start()
+                    logging.info('Started coordinated refresh for %s.', due)
+                atomic_status({'pid': os.getpid(), 'process_start': __import__('storage.run_lock', fromlist=['process_identity']).process_identity(os.getpid())[1], 'updated_at': now.isoformat(), 'services': {name: {'pid': child.pid, 'process_start': __import__('storage.run_lock', fromlist=['process_identity']).process_identity(child.pid)[1]} for name, child in children.items()}, 'api_healthy': health(api_url), 'sync_pid': None, 'coordinated_refresh_running': bool(sync and sync.is_alive()), 'schedule': schedule})
                 if STOP.exists():
-                    if sync is None and not (ROOT / 'data' / 'asset_sync.lock').exists():
+                    active_refresh = backend_refresh_active(api_url) if 'api' in children else False
+                    if (sync is None or not sync.is_alive()) and not (ROOT / 'data' / 'asset_sync.lock').exists() and active_refresh is False:
                         logging.info('Shutdown requested; stopping owned services.'); break
                     logging.info('Shutdown deferred until scheduled synchronization completes.')
                 time.sleep(10)
@@ -275,7 +329,11 @@ def run():
 
 
 def main():
-    parser = argparse.ArgumentParser(); parser.add_argument('action', choices=['run', 'stop', 'status'], nargs='?', default='run'); args = parser.parse_args()
+    parser = argparse.ArgumentParser(); parser.add_argument('action', choices=['run', 'stop', 'status', 'sync-now'], nargs='?', default='run'); args = parser.parse_args()
+    if args.action == 'sync-now':
+        load_dotenv(ROOT / '.env', override=False)
+        host = os.getenv('FOBE_API_HOST', '127.0.0.1'); port = int(os.getenv('FOBE_API_PORT', '8001'))
+        return request_coordinated_refresh(f'http://{host}:{port}')
     if args.action == 'stop':
         if not STATE.exists(): print('No controller status found.'); return 1
         STOP.write_text('stop\n', encoding='utf-8'); print('Shutdown requested; an active scheduled synchronization will be allowed to finish.'); return 0
@@ -306,7 +364,7 @@ def main():
             else: status['controller'] = 'Unknown (stale status or process identity unavailable)'
         except (OSError, ValueError, KeyError, TypeError): status['controller'] = 'Unknown (status unavailable)'
         try:
-            schedule = schedule_status(now, latest_completed(DB, now))
+            schedule = coordinated_schedule(DB, now)
             schedule['overdue'] = not schedule['satisfied']
             status['synchronization_schedule'] = schedule
         except (sqlite3.Error, OSError) as error:

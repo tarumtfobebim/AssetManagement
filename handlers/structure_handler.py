@@ -3,22 +3,22 @@ import json
 import sqlite3
 from pathlib import Path
 from contextlib import closing
+from storage.database_config import asset_database_path, connect_sqlite
 
-DEFAULT_DB = Path("data/asset_sync.db")
+DEFAULT_DB = asset_database_path()
 DEFAULT_OUTPUT = Path("data/collection_tree.json")
 
 
 def build_structure(db_path=DEFAULT_DB, excluded_collection_ids=None, active_only=False):
     """Return a JSON-ready hierarchy preserving direct Collection memberships."""
-    db_path = Path(db_path)
+    db_path = asset_database_path(db_path)
     if not db_path.is_file():
         raise FileNotFoundError(f"SQLite database not found: {db_path}")
 
     excluded = set(excluded_collection_ids or ())
 
     # Open read-only so the hierarchy generator cannot alter the baseline.
-    uri = db_path.resolve().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True)) as conn, conn:
+    with closing(connect_sqlite(db_path, readonly=True)) as conn, conn:
         conn.row_factory = sqlite3.Row
         tables = {
             row[0]

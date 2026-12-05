@@ -148,5 +148,5 @@ export function setupModelPicker({ viewer, getActiveModel, onSelected }) {
     canvasTarget: event.target === canvas
   }));
   canvas.addEventListener('click', event => void pick(event));
-  return { select, focus, locate };
+  return { select, focus, locate, forget: () => { selected = null; } };
 }

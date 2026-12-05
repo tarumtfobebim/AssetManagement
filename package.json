@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "test": "node --test frontend/test/*.test.js frontend/test/*.test.cjs",
     "test:browser": "playwright test",
-    "generate:ifc-index": "node scripts/generate-ifc-index.mjs",
+    "generate:ifc-index": "python scripts/generate_ifc_index.py",
     "watch:tunnel": "node scripts/watch-tunnel.cjs"
   },
   "devDependencies": {

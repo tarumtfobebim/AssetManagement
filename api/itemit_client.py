@@ -292,6 +292,9 @@ class ItemitClient:
             "items",
         )
 
+    def get_all_item_profiles(self, force_refresh=False):
+        return self._get_all("item-profiles", "item profiles", self.item_cache_ttl, force_refresh)
+
     def get_all_collections(self, force_refresh=False):
         return self._get_all("collections", "collections", self.collection_cache_ttl, force_refresh)
 

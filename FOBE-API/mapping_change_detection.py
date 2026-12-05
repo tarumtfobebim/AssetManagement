@@ -12,7 +12,7 @@ from typing import Any
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1])) if str(Path(__file__).resolve().parents[1]) not in sys.path else None
-from storage.change_properties import differences, display_value
+from storage.change_properties import differences, display_value, comparison_values, IFC_PROPERTIES, ITEMIT_PROPERTIES
 
 
 def source_revision(latest: dict[str, Any]) -> str:
@@ -21,7 +21,8 @@ def source_revision(latest: dict[str, Any]) -> str:
 
 
 def compare_sources(verified: dict[str, Any] | None, latest: dict[str, Any],
-                    available: dict[str, bool], previous_status: str | None = None) -> dict[str, Any]:
+                    available: dict[str, bool], previous_status: str | None = None,
+                    previous_changes: list[dict] | None = None, restored_sources=None) -> dict[str, Any]:
     """Compare the two source snapshots without mutating the verified baseline.
 
     Each source is either a snapshot object or None (confirmed absent). A source
@@ -62,16 +63,26 @@ def compare_sources(verified: dict[str, Any] | None, latest: dict[str, Any],
         else:
             for field, values in sorted(differences(source, before, after).items()):
                 changes.append({"source": source, "field": field, "type": "MODIFIED", "previous": deepcopy(display_value(field, values["previous"])), "latest": deepcopy(display_value(field, values["latest"]))})
+            # Missing fields are unknown, not a reversion. Keep previously
+            # recorded monitored differences until both values are comparable.
+            before_values, after_values = comparison_values(source, before), comparison_values(source, after)
+            allowed = IFC_PROPERTIES if source == 'ifc' else ITEMIT_PROPERTIES
+            for old in previous_changes or []:
+                field = old.get('field')
+                if old.get('source') == source and old.get('type') == 'MODIFIED' and field in allowed and (field not in before_values or field not in after_values):
+                    changes.append(deepcopy(old))
     # Confirmed absence takes priority over ordinary modification.  An
     # unavailable source is intentionally absent from ``missing``.
     if len(missing) == 2:
         status = "BOTH_DELETED"
     elif missing:
         status = f"{missing[0].upper()}_DELETED"
-    elif changes or previous_status in {"IFC_DELETED", "ITEMIT_DELETED", "BOTH_DELETED", "PENDING_VERIFICATION"}:
+    elif changes or previous_status in {"IFC_DELETED", "ITEMIT_DELETED", "BOTH_DELETED"} or restored_sources:
         status = "PENDING_VERIFICATION"
     elif unavailable:
-        status = "UNABLE_TO_VERIFY"
+        status = "PENDING_VERIFICATION" if previous_status == "PENDING_VERIFICATION" else "UNABLE_TO_VERIFY"
+    elif previous_status == 'PENDING_VERIFICATION' and previous_changes is None:
+        status = 'PENDING_VERIFICATION'  # no evidence about the prior review
     else:
         status = "VERIFIED"
     return {"status": status, "unavailable": unavailable, "latest": current, "changes": changes}

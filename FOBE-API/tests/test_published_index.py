@@ -1,54 +1,7 @@
 import hashlib
 import json
 import pytest
-import ifc_index_store
-from ifc_index_store import IfcIndexError, published_index_bundle, local_index_bundle
-
-
-def test_published_bundle_requires_valid_hash_and_model_identity(monkeypatch):
-    source_hash = 'a' * 64
-    index = {'schemaVersion': '1.0', 'modelKey': 'black', 'sourceSha256': source_hash, 'elementCount': 1, 'elements': [{'identity': {'modelKey': 'black', 'globalId': '0abcdefghijklmnopqrstu'}, 'name': 'Desk'}]}
-    index_bytes = json.dumps(index).encode()
-    manifest = {'schemaVersion': '1.0', 'generatedAt': '2026-01-01', 'models': [{'key': 'black', 'file': 'black.index.json', 'sourceSha256': source_hash, 'indexSha256': hashlib.sha256(index_bytes).hexdigest(), 'elementCount': 1}]}
-    data = {'manifest.json': json.dumps(manifest).encode(), 'black.index.json': index_bytes}
-    for key in ['building', 'white', 'foyer', 'research']:
-        other = {**index, 'modelKey': key, 'elements': [{'identity': {'modelKey': key, 'globalId': '0abcdefghijklmnopqrstu'}, 'name': 'Desk'}]}
-        raw = json.dumps(other).encode(); data[f'{key}.index.json'] = raw
-        manifest['models'].append({'key': key, 'file': f'{key}.index.json', 'sourceSha256': source_hash, 'indexSha256': hashlib.sha256(raw).hexdigest(), 'elementCount': 1})
-    data['manifest.json'] = json.dumps(manifest).encode()
-    class Response:
-        def __init__(self, value): self.value = value
-        def __enter__(self): return self
-        def __exit__(self, *args): pass
-        def read(self, limit): return self.value[:limit]
-    class Opener:
-        def open(self, request, timeout): return Response(data[request.full_url.rsplit('/', 1)[-1]])
-    monkeypatch.setattr(ifc_index_store, 'build_opener', lambda *args: Opener())
-    bundle = published_index_bundle('https://example.invalid/index')
-    assert bundle['models']['black'][0]['ifc_global_id'] == '0abcdefghijklmnopqrstu'
-    data['black.index.json'] += b' '
-    with pytest.raises(IfcIndexError): published_index_bundle('https://example.invalid/index')
-    with pytest.raises(IfcIndexError): published_index_bundle('http://example.invalid/index')
-
-
-@pytest.mark.parametrize('failure', ['manifest', 'model', 'incomplete', 'timeout', 'network'])
-def test_invalid_or_unavailable_published_bundle_fails_closed(monkeypatch, failure):
-    sha = 'a' * 64
-    index = {'schemaVersion': '1.0', 'modelKey': 'wrong' if failure == 'model' else 'black', 'sourceSha256': sha, 'elementCount': 1, 'elements': [{'identity': {'modelKey': 'black', 'globalId': 'g'}}]}
-    raw = json.dumps(index).encode()
-    manifest = {'schemaVersion': 'invalid' if failure == 'manifest' else '1.0', 'generatedAt': '2026-01-01', 'models': [{'key': 'black', 'file': 'black.index.json', 'sourceSha256': sha, 'indexSha256': hashlib.sha256(raw).hexdigest(), 'elementCount': 2 if failure == 'incomplete' else 1}]}
-    class Response:
-        def __init__(self, value): self.value = value
-        def __enter__(self): return self
-        def __exit__(self, *args): pass
-        def read(self, limit): return self.value[:limit]
-    class Opener:
-        def open(self, request, timeout):
-            if failure == 'timeout': raise TimeoutError('timed out')
-            if failure == 'network': raise OSError('unavailable')
-            return Response(json.dumps(manifest).encode() if request.full_url.endswith('manifest.json') else raw)
-    monkeypatch.setattr(ifc_index_store, 'build_opener', lambda *args: Opener())
-    with pytest.raises(IfcIndexError): published_index_bundle('https://example.invalid/index')
+from ifc_index_store import IfcIndexError, local_index_bundle
 
 
 def make_local_bundle(path):
@@ -71,6 +24,24 @@ def test_local_bundle_validates_hashes_and_complete_model_set(tmp_path):
     with pytest.raises(IfcIndexError): local_index_bundle(tmp_path)
 
 
+def test_isolated_bundle_can_validate_explicit_discovered_model_with_spaces(tmp_path):
+    key = 'New Room'
+    source = 'a' * 64
+    index = {'schemaVersion': '1.0', 'modelKey': key, 'sourceSha256': source, 'elementCount': 1,
+             'elements': [{'identity': {'modelKey': key, 'globalId': '0abcdefghijklmnopqrstu'}}]}
+    raw = json.dumps(index).encode()
+    (tmp_path / f'{key}.index.json').write_bytes(raw)
+    manifest = {'schemaVersion': '1.0', 'generatedAt': '2026-01-01', 'models': [
+        {'key': key, 'file': f'{key}.index.json', 'sourceSha256': source,
+         'indexSha256': hashlib.sha256(raw).hexdigest(), 'elementCount': 1}]}
+    (tmp_path / 'manifest.json').write_text(json.dumps(manifest), encoding='utf8')
+    assert set(local_index_bundle(tmp_path, expected_models={key})['models']) == {key}
+    with pytest.raises(IfcIndexError):
+        local_index_bundle(tmp_path, expected_models={key, 'Missing'})
+    with pytest.raises(IfcIndexError):
+        local_index_bundle(tmp_path)
+
+
 def test_local_bundle_rejects_missing_model_and_legacy_manifest(tmp_path):
     make_local_bundle(tmp_path)
     manifest = json.loads((tmp_path / 'manifest.json').read_text())
@@ -82,19 +53,6 @@ def test_local_bundle_rejects_missing_model_and_legacy_manifest(tmp_path):
     del manifest['models'][0]['indexSha256']
     (tmp_path / 'manifest.json').write_text(json.dumps(manifest))
     with pytest.raises(IfcIndexError): local_index_bundle(tmp_path)
-
-
-def test_configured_relative_local_directory_uses_project_root(tmp_path, monkeypatch):
-    import main as api
-    directory = tmp_path / 'published'
-    directory.mkdir()
-    make_local_bundle(directory)
-    monkeypatch.setattr(api, 'PROJECT_ROOT', tmp_path)
-    monkeypatch.setenv('FOBE_PUBLISHED_IFC_INDEX_DIR', 'published')
-    monkeypatch.setenv('FOBE_PUBLISHED_IFC_INDEX_URL', 'https://unused.invalid')
-    assert api.load_verification_bundle()['models']['black'][0]['ifc_name'] == 'Desk'
-    (directory / 'black.index.json').unlink()
-    assert api.load_verification_bundle()['revision'] is None
 
 
 def test_local_snapshot_detects_modification_and_missing_element(tmp_path):

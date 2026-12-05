@@ -1,27 +1,33 @@
+import { renderIfcProperties } from './ifc-properties.js';
+import { attachCopyField } from './copy-field.js';
+import { renderAdditionalProperties } from './additional-properties.js';
+import { matchesMappingState } from './mapping-selection.js';
 import './style.css';
 import './shared-components.css';
-import { createMapping, getRooms, getAsset, getAssets, getCollections, getMappingStatus, getMappings, updateDisplayName, getHealth, refreshCapability, startRefresh, getRefreshStatus, verificationCapability, getPendingVerification, getUnmappedChanges, verifyMapping, resolutionCapability, unlinkMapping, remapMapping, getMappingManagement, establishBaseline } from './api.js';
-import { configureRooms, effectiveRoom, roomLabel, resolveRoom, roomCompatibility } from './room-resolution.js';
+import { createMapping, getRooms, getAsset, getAssets, getCollections, getMappingStatus, getMappings, updateDisplayName, refreshCapability, startRefresh, getRefreshStatus, verificationCapability, getPendingVerification, verifyMapping, resolutionCapability, unlinkMapping, getMappingManagement, establishBaseline, IFC_REFRESH_KEY } from './api.js';
+import { configureRooms, configureRoomsUnavailable, effectiveRoom, roomLabel, roomCompatibility, roomFilterWarning, roomRecommended, locationFilterKey } from './room-resolution.js';
 import { runRefresh } from './refresh-workflow.js';
 import { setupChangeReview } from './change-review-ui.js';
 import { isExcludedIfcEntity, loadIfcIndexes, resolveMappingIdentity, shouldDisplayIfcInMappingList } from './ifc-index.js';
 import { createSubmissionGuard, submitMappingEntries } from './confirmation-workflow.js';
 import { makeSearchableSelect } from './searchable-select.js';
-import { mappingDisplayName as presentMappingName, verifiedIfcElement, verifiedItemitAsset } from './mapping-presentation.js';
+import { mappingDisplayName as presentMappingName, verifiedIfcElement, verifiedItemitAsset, formatOptional } from './mapping-presentation.js';
 
 const $ = id => document.getElementById(id);
 const refreshMetadata = document.createElement('p');
 refreshMetadata.className = 'index-state';
 refreshMetadata.textContent = 'Loading inventory data...';
 document.querySelector('.header-metadata').append(refreshMetadata);
-const refreshSummary = document.createElement('p'); refreshSummary.className = 'index-state'; refreshSummary.setAttribute('role', 'status');
-document.querySelector('.header-metadata').append(refreshSummary);
+const fragmentRegistration = document.createElement('p'); fragmentRegistration.className = 'fragment-registration'; fragmentRegistration.setAttribute('role', 'status'); fragmentRegistration.hidden = true;
+document.querySelector('.header-metadata').append(fragmentRegistration);
 const roomConfigurationNotice = document.createElement('p'); roomConfigurationNotice.className = 'message error'; roomConfigurationNotice.setAttribute('role', 'alert'); roomConfigurationNotice.hidden = true;
 document.querySelector('.asset-panel .panel-heading').after(roomConfigurationNotice);
 let refreshWorkflowRunning = false;
+let roomConfigurationStatus = 'loading';
 let startupPromise;
 let changeReview;
 let pendingReviews = [];
+let reviewKnown = false;
 let maintenanceAuthorized = false;
 let management = null, managementVersion = 0, resolutionAllowed = false, pendingUnmap = null;
 const els = Object.fromEntries(['model', 'ifc-query', 'ifc-scope', 'ifc-status', 'ifc-filter-toggle', 'ifc-filter-panel', 'ifc-list', 'ifc-count', 'ifc-previous', 'ifc-next', 'ifc-page', 'clear-ifc-filters', 'single-mode', 'batch-mode', 'mode-label', 'select-visible', 'select-visible-label', 'review-empty', 'single-review', 'review-guidance', 'ifc-card', 'asset-card', 'batch-queue', 'batch-progress', 'assign', 'confirm', 'unmap', 'clear-batch', 'asset-query', 'location', 'collection', 'asset-status', 'asset-filter-toggle', 'asset-filter-panel', 'clear-asset-filters', 'active-filters', 'asset-list', 'asset-count', 'previous', 'next', 'page', 'message', 'index-state', 'refresh-data', 'refresh-indicator'].map(id => [id, $(id)]));
@@ -63,7 +69,7 @@ function switchMode(mode, afterSwitch = () => {}) {
 const runMappingSubmission = createSubmissionGuard();
 const runUnmapping = createSubmissionGuard();
 const PAGE_SIZE = 25;
-const locationKey = location => resolveRoom(location) || 'other';
+const locationKey = locationFilterKey;
 const text = value => typeof value === 'string' && value.trim() ? value.trim() : 'Not available';
 const identity = element => element?.identity?.globalId ? element.identity : null;
 const keyOf = element => { const id = identity(element); return id && `${id.modelKey}:${id.globalId}`; };
@@ -73,6 +79,18 @@ const isConfirmed = element => Boolean(mappingFor(element));
 const isAvailableForNewMapping = element => !isExcludedIfcEntity(element?.ifcType);
 
 function message(value = '', tone = '') { els.message.textContent = value; els.message.className = `message ${tone}`; }
+function setFragmentRegistration(outcome) {
+  if (!outcome || outcome.status === 'SUCCESS') { fragmentRegistration.hidden = true; fragmentRegistration.textContent = ''; return; }
+  const reason = outcome.reason ? `: ${outcome.reason}` : '';
+  fragmentRegistration.textContent = `Fragment registration: ${String(outcome.status || 'unknown').replaceAll('_', ' ').toLowerCase()}${reason}.`;
+  fragmentRegistration.hidden = false;
+}
+function setSyncStatuses(job) {
+  setFragmentRegistration(job?.fragment_outcome);
+  if (job && !['COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED'].includes(job.status)) {
+    setInventoryStatus('Synchronizing data...', { loading: true });
+  }
+}
 function setInventoryStatus(text, { loading = false, retry = false } = {}) {
   refreshMetadata.replaceChildren();
   if (loading) { const spinner = document.createElement('span'); spinner.className = 'inventory-status-spinner'; spinner.setAttribute('aria-hidden', 'true'); refreshMetadata.append(spinner); }
@@ -83,7 +101,7 @@ function updateInventoryStatus() {
   const loading = state.ifcLoading || state.assetsLoading || state.mappingsLoading || state.isRefreshing;
   if (loading) { setInventoryStatus('Loading inventory data...', { loading: true }); return; }
   if (state.ifcError || state.assetsError || state.collectionsError || state.mappingsError) { setInventoryStatus('Unable to refresh inventory', { retry: true }); return; }
-  if (state.lastInventoryRefresh) setInventoryStatus(`Last updated ${formatRefreshedAt(state.lastInventoryRefresh)}`);
+  if (state.lastInventoryRefresh) setInventoryStatus(`Inventory loaded ${formatRefreshedAt(state.lastInventoryRefresh)}`);
 }
 function retryButton(label, action) { const button = document.createElement('button'); button.type = 'button'; button.className = 'loading-retry'; button.textContent = 'Retry'; button.setAttribute('aria-label', `Retry ${label}`); button.addEventListener('click', action); return button; }
 function renderLoadingList(node) { node.replaceChildren(); }
@@ -99,13 +117,17 @@ function formatIfcType(value) {
   const names = { BUILDINGELEMENTPROXY: 'Building Element Proxy', FURNISHINGELEMENT: 'Furnishing Element', FURNITURETYPE: 'Furniture Type', WALLSTANDARDCASE: 'Wall Standard Case', BUILDINGELEMENTPROXYTYPE: 'Building Element Proxy Type', FLOWTERMINAL: 'Flow Terminal', LIGHTFIXTURE: 'Light Fixture', CURTAINWALL: 'Curtain Wall', BUILDINGSTOREY: 'Building Storey' };
   const key = String(value || '').replace(/^IFC/, ''); return names[key] || (key ? `${key[0]}${key.slice(1).toLowerCase()}` : 'Unknown IFC type');
 }
-async function copyIdentifier(value) { try { await navigator.clipboard.writeText(value); message('Identifier copied.', 'success'); } catch { message('Unable to copy this identifier.', 'error'); } }
 function setRecord(node, { title, primary, facts = [], identifier, details = [] }) {
+  details = details.map(detail => ({ ...detail, value: formatOptional(detail.value) || 'Not provided' }));
   const identityRow = identifier ? `<div class="record-identifier"><span>${escape(identifier.label)}</span><code title="${escape(identifier.value)}">${escape(shortId(identifier.value))}</code><button type="button" class="copy-id" data-copy="${escape(identifier.value)}" aria-label="Copy ${escape(identifier.label)}">Copy</button></div>` : '';
-  node.innerHTML = `<span class="record-label">${escape(title)}</span><strong>${escape(primary)}</strong><div class="record-facts">${facts.filter(Boolean).map(fact => `<span>${escape(fact)}</span>`).join('')}</div>${identityRow}${details.length ? `<details class="record-details"><summary>Details</summary>${details.map(detail => `<div><span>${escape(detail.label)}</span><code>${escape(detail.value)}</code>${detail.copy ? `<button type="button" class="copy-id" data-copy="${escape(detail.value)}" aria-label="Copy ${escape(detail.label)}">Copy</button>` : ''}</div>`).join('')}</details>` : ''}`;
+  node.innerHTML = `<span class="record-label">${escape(title)}</span><strong>${escape(primary)}</strong><div class="record-facts">${facts.filter(Boolean).map(fact => `<span>${escape(fact)}</span>`).join('')}</div>${identityRow}${details.length ? `<section class="record-details"><h4>Details</h4>${details.map(detail => `<div class="property-field${/GlobalId|UUID|Description|Location|Collections/i.test(detail.label) ? ' property-wide' : ''}"><span>${escape(detail.label)}</span><code>${escape(detail.value)}</code>${detail.copy ? `<button type="button" class="copy-id" data-copy="${escape(detail.value)}" aria-label="Copy ${escape(detail.label)}">⧉</button>` : ''}</div>`).join('')}</section>` : ''}`;
   const detail = node.querySelector('details'); if (detail) rememberDetails(detail, node.id);
-  node.querySelectorAll('[data-copy]').forEach(button => button.addEventListener('click', () => void copyIdentifier(button.dataset.copy)));
+  node.querySelectorAll('[data-copy]').forEach(button => attachCopyField(button, button.dataset.copy, button.getAttribute('aria-label').replace(/^Copy /, '')));
 }
+function provided(value) { return value === null || value === undefined || (typeof value === 'string' && !value.trim()) ? 'Not provided' : String(value); }
+function creationDate(value) { if (!value) return ''; const date = new Date(value); return Number.isNaN(date.getTime()) ? '' : date.toLocaleString(); }
+const ifcDisplayFields = new Set(['Manufacturer', 'Brand', 'Model number', 'Serial number', 'Reference', 'Fire rating', 'Load bearing', 'Is external', 'Material', 'Width', 'Height', 'Length', 'Depth']);
+function ifcDisplayProperties(element) { return Object.entries(element.properties || {}).filter(([label, value]) => ifcDisplayFields.has(label) && formatOptional(value) !== '' && ['string', 'number', 'boolean'].includes(typeof value)); }
 function formatIndexedAt(value) { const date = new Date(value); return Number.isNaN(date.getTime()) ? 'timestamp unavailable' : new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: false, timeZone: 'UTC', timeZoneName: 'short' }).format(date); }
 function formatRefreshedAt(value) { return new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' }).format(value); }
 function refreshConfirm() {
@@ -113,7 +135,7 @@ function refreshConfirm() {
   const active = state.mode === 'batch' ? state.batch.filter(valid) : valid({ element: state.selectedIfc, asset: state.selectedAsset }) ? [{ element: state.selectedIfc, asset: state.selectedAsset }] : [];
   // Inventory can be read without Firestore, but mapping writes require a
   // successful mapping read so existing confirmed mappings remain protected.
-  els.confirm.disabled = !maintenanceAuthorized || state.isRefreshing || state.isSubmitting || state.isUnmapping || !state.apiAvailable || !state.mappingsAvailable || active.length === 0;
+  els.confirm.disabled = !maintenanceAuthorized || state.isRefreshing || state.isSubmitting || state.isUnmapping || !state.apiAvailable || !state.mappingsAvailable || Boolean(state.ifcError) || active.length === 0;
   els.confirm.textContent = state.isSubmitting ? 'Confirming...' : state.mode === 'batch' ? `Confirm batch (${active.length})` : 'Confirm mapping';
   els.confirm.setAttribute('aria-busy', String(state.isSubmitting));
   els.assign.hidden = state.mode !== 'batch';
@@ -147,29 +169,32 @@ function renderIfcCard() {
   els['ifc-card'].hidden = !state.selectedIfc;
   if (!state.selectedIfc) return;
   const mapped = mappingFor(state.selectedIfc); const element = mapped ? verifiedIfcElement(mapped, state.selectedIfc) : state.selectedIfc; const id = identity(element);
-  setRecord(els['ifc-card'], { title: mapped ? 'Confirmed IFC element' : 'Selected IFC element', primary: elementName(element), facts: [formatIfcType(element.ifcType), `Model · ${id.modelKey}`, mapped ? 'Confirmed mapping' : 'Ready to map'], identifier: { label: 'GlobalId', value: id.globalId }, details: [{ label: 'IFC GlobalId', value: id.globalId, copy: true }, { label: 'Model', value: id.modelKey }, { label: 'Description', value: text(element.description) }, ...(element.objectType ? [{ label: 'Object type', value: element.objectType }] : []), ...(element.tag ? [{ label: 'Tag', value: element.tag }] : [])] });
+  setRecord(els['ifc-card'], { title: mapped ? 'Confirmed IFC element · Last verified' : 'Selected IFC element', primary: elementName(element), facts: [`Model - ${id.modelKey}`], details: [{ label: 'IFC GlobalId', value: id.globalId, copy: Boolean(id.globalId) }, { label: 'IFC type', value: element.ifcType }, { label: 'Description', value: element.description }, { label: 'Object type', value: element.objectType }, { label: 'Tag', value: element.tag }] });
+  const verifiedDetails = renderIfcProperties(element, mapped ? 'Last-verified IFC information' : 'IFC information', mapped && !state.selectedIfc._sourceMissing ? state.selectedIfc : null);
+  if (verifiedDetails) els['ifc-card'].append(verifiedDetails);
   if (element._sourceMissing) { const warning = document.createElement('p'); warning.setAttribute('role', 'status'); warning.textContent = 'Selected IFC element is no longer available. Mapping confirmation is disabled.'; els['ifc-card'].append(warning); }
 }
 function renderAssetCard() {
   els['asset-card'].hidden = !state.selectedAsset;
   if (!state.selectedAsset) return;
   const mapped = mappingFor(state.selectedIfc); const asset = mapped ? (verifiedItemitAsset(mapped) || { id: mapped.itemit_item_id, name: 'Verified asset details unavailable' }) : state.selectedAsset;
-  setRecord(els['asset-card'], { title: 'Selected itemit asset', primary: text(asset.name), facts: [`Serial · ${text(asset.serial)}`, text(asset.current_location), ...(asset.type ? [`Type · ${asset.type}`] : [])], identifier: { label: 'UUID', value: asset.id }, details: [{ label: 'itemit UUID', value: asset.id, copy: true }, { label: 'Description', value: text(asset.description) }, ...(asset.collections?.length ? [{ label: 'Collections', value: asset.collections.join(', ') }] : [])] });
+  setRecord(els['asset-card'], { title: mapped ? 'Confirmed ItemIT asset · Last verified' : 'Selected ItemIT asset', primary: provided(asset.name), details: [{ label: 'ItemIT UUID', value: asset.id, copy: Boolean(asset.id) }, { label: 'Serial number', value: asset.serial }, { label: 'Description', value: asset.description }, { label: 'Asset type', value: asset.type }, { label: 'Location', value: asset.current_location }, { label: 'Collections', value: asset.collections }, { label: 'Archived status', value: typeof asset.archived === 'boolean' ? (asset.archived ? 'Archived' : 'Active') : null }] });
+  els['asset-card'].append(renderAdditionalProperties(state.selectedAsset, asset));
   if (asset._sourceMissing) { const warning = document.createElement('p'); warning.setAttribute('role', 'status'); warning.textContent = 'Selected itemit asset is no longer available. Mapping confirmation is disabled.'; els['asset-card'].append(warning); }
 }
 function renderDisplayName() {
-  const mapped = state.selectedIfc && mappingFor(state.selectedIfc); const visible = state.mode === 'single' && Boolean(mapped);
+  const mapped = state.selectedIfc && mappingFor(state.selectedIfc); const visible = state.mode === 'single' && Boolean(mapped || (state.selectedIfc && state.selectedAsset));
   const view = document.getElementById('display-name-view'); const editor = document.getElementById('display-name-editor');
   if (!view || !editor) return;
-  document.getElementById('edit-display-name').hidden = !maintenanceAuthorized;
+  document.getElementById('edit-display-name').hidden = !mapped || !maintenanceAuthorized;
   view.hidden = !visible || state.editingDisplayName; editor.hidden = !visible || !state.editingDisplayName;
   let reviewBadge = document.getElementById('mapping-pending-review');
   if (!reviewBadge) { reviewBadge = document.createElement('span'); reviewBadge.id = 'mapping-pending-review'; reviewBadge.className = 'status-badge status-unmapped'; view.before(reviewBadge); }
-  const pending = visible && pendingReviews.some(row => row.model_key === mapped.model_key && row.ifc_global_id === mapped.ifc_global_id && (row.room_issue || (row.verification_status !== 'VERIFIED' && row.verification_status !== 'BASELINE_REQUIRED')));
+  const pending = Boolean(mapped) && visible && pendingReviews.some(row => row.model_key === mapped.model_key && row.ifc_global_id === mapped.ifc_global_id && (row.room_issue || (row.verification_status !== 'VERIFIED' && row.verification_status !== 'BASELINE_REQUIRED')));
   reviewBadge.textContent = 'Awaiting review'; reviewBadge.hidden = !pending;
   if (!visible) return;
   document.getElementById('display-name-value').textContent = mappingDisplayName(mapped, state.selectedIfc);
-  if (state.editingDisplayName) document.getElementById('display-name-input').value = mapped.display_name || '';
+  if (state.editingDisplayName && mapped) document.getElementById('display-name-input').value = mapped.display_name || '';
 }
 function elementsForCurrentModel() {
   if (els.model.value) return state.indexes.get(els.model.value)?.elements || [];
@@ -182,7 +207,7 @@ function eligibleIfc(element) {
   if (!shouldDisplayIfcInMappingList(element, { hasConfirmedMapping: mapped })) return false;
   if (scope === 'likely' && !mapped && element.candidate?.classification !== 'LIKELY_ASSET') return false;
   if (scope === 'review' && !mapped && element.candidate?.classification === 'BUILDING_COMPONENT') return false;
-  const filter = els['ifc-status'].value; if (filter === 'CONFIRMED' && !mapped) return false; if (filter === 'UNMAPPED' && mapped) return false;
+  const filter = els['ifc-status'].value; if (!matchesMappingState(mappingFor(element), filter)) return false;
   const query = els['ifc-query'].value.trim().toLowerCase();
   return !query || [element.name, element.ifcType, element.tag, identity(element)?.globalId].some(value => String(value || '').toLowerCase().includes(query));
 }
@@ -212,13 +237,13 @@ function currentInventoryRoom() { return effectiveRoom(identity(state.selectedIf
 function assetMatches(asset) {
   const query = els['asset-query'].value.trim().toLowerCase();
   const room = currentInventoryRoom();
-  if (room && roomCompatibility(room, asset.current_location) !== 'same') return false;
+  if (room && roomCompatibility(room, asset.current_location) !== 'same' && !roomRecommended(room, asset.current_location)) return false;
   if (query && ![asset.name, asset.serial].some(value => String(value || '').toLowerCase().includes(query))) return false;
   if (!room && els.location.value && locationKey(asset.current_location) !== els.location.value) return false;
   const collection = els.collection.value; const memberships = collectionNames(asset); if (collection === 'NO_COLLECTION_RECORDED' && memberships.length) return false;
   if (collection && collection !== 'NO_COLLECTION_RECORDED' && !memberships.some(item => (typeof item === 'string' ? item : item.id) === collection)) return false;
-  const linked = state.mappings.some(mapping => mapping.itemit_item_id === asset.id); const status = els['asset-status'].value;
-  return !status || (status === 'CONFIRMED' ? linked : !linked);
+  const linked = state.mappings.find(mapping => isActiveMapping(mapping) && mapping.itemit_item_id === asset.id); const status = els['asset-status'].value;
+  return matchesMappingState(linked, status);
 }
 function renderAssets() {
   if (state.assetsLoading && !state.assetsLoaded) { renderLoadingList(els['asset-list']); els['asset-count'].textContent = ''; els.page.textContent = ''; els.previous.disabled = true; els.next.disabled = true; return; }
@@ -256,10 +281,22 @@ function renderBatch() {
   for (const entry of state.batch) {
     const active = keyOf(entry.element) === keyOf(state.selectedIfc); const globalId = identity(entry.element)?.globalId; const row = document.createElement('article'); row.className = 'queue-row'; row.classList.toggle('active', active);
     const proposed = active && state.selectedAsset && state.selectedAsset.id !== entry.asset?.id ? state.selectedAsset : null;
-    const select = document.createElement('button'); select.type = 'button'; select.disabled = state.isSubmitting; select.className = 'queue-select'; select.setAttribute('aria-pressed', String(active)); select.innerHTML = `<span class="queue-element"><span class="queue-choice"><span class="queue-radio" aria-hidden="true"></span>${active ? '<span class="queue-current">Currently selected</span>' : ''}</span><strong>${escape(elementName(entry.element))}</strong><span><code>${escape(shortId(globalId))}</code><em>${escape(formatIfcType(entry.element.ifcType))}</em></span></span><span class="queue-assignment">${entry.asset ? `<strong>${escape(text(entry.asset.name))}</strong><span>Serial · ${escape(text(entry.asset.serial))}</span><span>Location · ${escape(text(entry.asset.current_location))}</span>` : proposed ? '' : '<strong>Not assigned</strong><span>Choose an itemit asset</span>'}${proposed ? `<span class="queue-proposed-label">${entry.asset ? 'Proposed replacement' : 'Ready to assign'}</span><strong>${escape(text(proposed.name))}</strong><span>Serial · ${escape(text(proposed.serial))}</span><span>Location · ${escape(text(proposed.current_location))}</span>` : ''}</span><em class="status-badge ${entry.asset ? 'status-assigned' : 'status-unmapped'}">${entry.asset ? 'Assigned' : 'Unassigned'}</em>`;
+    const select = document.createElement('button'); select.type = 'button'; select.disabled = state.isSubmitting; select.className = 'queue-select'; select.setAttribute('aria-pressed', String(active)); select.innerHTML = `<span class="queue-element"><span class="queue-choice"><span class="queue-radio" aria-hidden="true"></span>${active ? '<span class="queue-current">Currently selected</span>' : ''}</span><strong>${escape(elementName(entry.element))}</strong><span><em>${escape(formatIfcType(entry.element.ifcType))}</em></span></span><span class="queue-assignment">${entry.asset ? `<strong>${escape(text(entry.asset.name))}</strong><span>Serial · ${escape(text(entry.asset.serial))}</span><span>Location · ${escape(text(entry.asset.current_location))}</span>` : proposed ? '' : '<strong>Not assigned</strong><span>Choose an itemit asset</span>'}${proposed ? `<span class="queue-proposed-label">${entry.asset ? 'Proposed replacement' : 'Ready to assign'}</span><strong>${escape(text(proposed.name))}</strong><span>Serial · ${escape(text(proposed.serial))}</span><span>Location · ${escape(text(proposed.current_location))}</span>` : ''}</span><em class="status-badge ${entry.asset ? 'status-assigned' : 'status-unmapped'}">${entry.asset ? 'Assigned' : 'Unassigned'}</em>`;
     select.addEventListener('click', () => { if (keyOf(state.selectedIfc) !== keyOf(entry.element)) { selectionVersion++; state.selectedAsset = null; } state.selectedIfc = entry.element; render(); }); row.append(select);
     const detailAsset = proposed || entry.asset;
-    const details = document.createElement('details'); details.className = 'queue-details'; details.innerHTML = `<summary>Details</summary><dl><div><dt>IFC GlobalId</dt><dd><code>${escape(globalId)}</code></dd></div><div><dt>IFC type</dt><dd>${escape(formatIfcType(entry.element.ifcType))}</dd></div><div><dt>Model</dt><dd>${escape(identity(entry.element)?.modelKey || 'Not available')}</dd></div>${detailAsset ? `<div><dt>${proposed ? 'Proposed asset' : 'Asset'}</dt><dd>${escape(text(detailAsset.name))}</dd></div><div><dt>Serial</dt><dd>${escape(text(detailAsset.serial))}</dd></div><div><dt>UUID</dt><dd><code>${escape(detailAsset.id)}</code></dd></div><div><dt>Location</dt><dd>${escape(text(detailAsset.current_location))}</dd></div><div><dt>Description</dt><dd>${escape(text(detailAsset.description))}</dd></div>` : ''}</dl>`; rememberDetails(details, `queue:${keyOf(entry.element)}`); row.append(details);
+    const details = document.createElement('details'); details.className = 'queue-details'; details.innerHTML = `<summary>Details</summary><dl><div><dt>IFC GlobalId</dt><dd><code>${escape(provided(globalId))}</code><button type="button" class="copy-id" data-copy="${escape(globalId)}" aria-label="Copy IFC GlobalId">⧉</button></dd></div><div><dt>IFC type</dt><dd>${escape(formatIfcType(entry.element.ifcType))}</dd></div><div><dt>Model</dt><dd>${escape(provided(identity(entry.element)?.modelKey))}</dd></div><div><dt>Description</dt><dd>${escape(provided(entry.element.description))}</dd></div><div><dt>Object type</dt><dd>${escape(provided(entry.element.objectType))}</dd></div><div><dt>Type name</dt><dd>${escape(provided(entry.element.typeName))}</dd></div><div><dt>Tag</dt><dd>${escape(provided(entry.element.tag))}</dd></div><div><dt>Building storey</dt><dd>${escape(provided(entry.element.storey))}</dd></div>${detailAsset ? `<div><dt>${proposed ? 'Proposed asset' : 'Asset'}</dt><dd>${escape(provided(detailAsset.name))}</dd></div><div><dt>Serial</dt><dd>${escape(provided(detailAsset.serial))}</dd></div><div><dt>ItemIT UUID</dt><dd><code>${escape(provided(detailAsset.id))}</code><button type="button" class="copy-id" data-copy="${escape(detailAsset.id)}" aria-label="Copy ItemIT UUID">⧉</button></dd></div><div><dt>Location</dt><dd>${escape(provided(detailAsset.current_location))}</dd></div><div><dt>Description</dt><dd>${escape(provided(detailAsset.description))}</dd></div><div><dt>Collections</dt><dd>${escape(provided(detailAsset.collections?.join(', ') || null))}</dd></div><div><dt>Archived</dt><dd>${typeof detailAsset.archived === 'boolean' ? (detailAsset.archived ? 'Archived' : 'Active') : 'Not provided'}</dd></div><div><dt>Created</dt><dd>${escape(creationDate(detailAsset.createdAt || detailAsset.created?.at?.timestamp))}</dd></div><div><dt>Created by</dt><dd>${escape(provided(detailAsset.created?.by?.name))}</dd></div><div><dt>Record type</dt><dd>${escape(provided(detailAsset.type))}</dd></div>` : ''}</dl>`; details.querySelectorAll('[data-copy]').forEach(button => attachCopyField(button, button.dataset.copy, button.getAttribute('aria-label').replace(/^Copy /, ''))); rememberDetails(details, `queue:${keyOf(entry.element)}`); row.append(details);
+    const detailsList = details.querySelector('dl');
+    // Optional fields are omitted; identity, type, model and selection
+    // warnings remain visible even when source data is incomplete.
+    for (const line of detailsList.children) {
+      const label = line.querySelector('dt')?.textContent;
+      if (['Description', 'Object type', 'Type name', 'Tag', 'Building storey', 'Collections', 'Archived', 'Created', 'Created by', 'Record type'].includes(label) && ['Not provided', ''].includes(line.querySelector('dd')?.textContent.trim())) line.remove();
+    }
+    for (const [label, value] of [['IFC classification', entry.element.ifcClassification], ['App classification', entry.element.candidate?.classification], ...ifcDisplayProperties(entry.element)]) {
+      if (!formatOptional(value)) continue;
+      const line = document.createElement('div'); const term = document.createElement('dt'); const description = document.createElement('dd');
+      term.textContent = label; description.textContent = typeof value === 'boolean' ? (value ? 'Yes' : 'No') : String(value); line.append(term, description); detailsList.append(line);
+    }
     list.append(row);
   }
   els['batch-queue'].append(list); list.scrollTop = previousScroll;
@@ -267,6 +304,8 @@ function renderBatch() {
 function render() {
   const single = state.mode === 'single'; const hasIfc = Boolean(state.selectedIfc); const hasAsset = Boolean(state.selectedAsset); const showPairPreview = single && (hasIfc || hasAsset);
   const room = currentInventoryRoom();
+  roomConfigurationNotice.textContent = roomFilterWarning(identity(state.selectedIfc)?.modelKey, els.model.value, roomConfigurationStatus);
+  roomConfigurationNotice.hidden = !roomConfigurationNotice.textContent;
   document.getElementById('asset-room').textContent = room ? roomLabel(room) : '';
   els.location.closest('label').hidden = Boolean(room);
   if (room && els.location.value && els.location.value !== room) { els.location.value = ''; selectControls.location.refresh(); }
@@ -380,6 +419,7 @@ function assignBatchAsset() {
 async function confirmMappings() {
   await runMappingSubmission(async () => {
     if (state.isSubmitting) return;
+    if (state.ifcError) { message('IFC inventory is out of date. Refresh it before confirming a mapping.', 'error'); return; }
     const entries = state.mode === 'batch' ? state.batch.filter(entry => entry.asset && !entry.asset._sourceMissing && !entry.element._sourceMissing && !isConfirmed(entry.element)) : [{ element: state.selectedIfc, asset: state.selectedAsset }];
     if (entries.some(entry => roomCompatibility(identity(entry.element)?.modelKey, entry.asset?.current_location) !== 'same')) { message('Each IFC element and itemit asset must be in the same known room.', 'error'); return; }
     const conflict = entries.find(entry => state.mappings.some(mapping => isActiveMapping(mapping) && mapping.itemit_item_id === entry.asset?.id));
@@ -460,12 +500,12 @@ function restoreIfcSelections(indexes) {
   if (state.selectedIfc) state.selectedIfc = selected || { ...state.selectedIfc, _sourceMissing: true };
   state.batch = state.batch.map(entry => ({ ...entry, element: indexedElement(entry.element, indexes) || { ...entry.element, _sourceMissing: true } }));
 }
-async function loadIfcData({ refresh = false } = {}) {
+async function loadIfcData({ refresh = false, revision } = {}) {
   if (state.ifcLoading || state.ifcRefreshing) return;
   const initial = !state.ifcLoaded;
   state.ifcLoading = initial; state.ifcRefreshing = refresh && !initial; state.ifcError = null; render();
   try {
-    const { manifest, indexes } = await loadIfcIndexes(undefined, { forceRefresh: refresh });
+    const { manifest, indexes } = await loadIfcIndexes(undefined, { forceRefresh: refresh, revision });
     const currentModel = els.model.value;
     state.indexes = indexes; state.ifcLoaded = true; restoreIfcSelections(indexes);
     const mappingModels = manifest.models.filter(model => model.key !== 'building');
@@ -474,13 +514,13 @@ async function loadIfcData({ refresh = false } = {}) {
     if ([...els.model.options].some(option => option.value === currentModel)) els.model.value = currentModel;
     els['index-state'].textContent = `${mappingModels.length} mapping models · Indexed ${formatIndexedAt(manifest.generatedAt)}`;
   } catch (error) {
-    state.ifcError = error; els['index-state'].textContent = 'IFC index unavailable'; message(error.message || 'Unable to load IFC elements.', 'error');
+    state.ifcError = error; els['index-state'].textContent = state.ifcLoaded ? 'IFC inventory is stale' : 'IFC index unavailable'; message(error.message || 'Unable to load IFC elements.', 'error');
   } finally { state.ifcLoading = false; state.ifcRefreshing = false; updateInventoryStatus(); render(); }
 }
 async function refreshData({ announce = true } = {}) {
   if (state.isRefreshing) return;
   state.isRefreshing = true;
-  els['refresh-data'].disabled = refreshWorkflowRunning; els['refresh-data'].setAttribute('aria-busy', String(refreshWorkflowRunning)); els['refresh-data'].textContent = 'Refresh data'; els['refresh-indicator'].hidden = true;
+  els['refresh-data'].disabled = refreshWorkflowRunning; els['refresh-data'].setAttribute('aria-busy', String(refreshWorkflowRunning)); els['refresh-data'].textContent = refreshWorkflowRunning ? 'Synchronizing...' : 'Retrieve all data'; els['refresh-indicator'].hidden = true;
   state.assetsLoading = !state.assetsLoaded; state.mappingsLoading = !state.mappingsLoaded; state.assetsError = null; state.collectionsError = null; state.mappingsError = null; updateInventoryStatus(); render();
   if (announce) message();
   try {
@@ -512,11 +552,11 @@ async function refreshData({ announce = true } = {}) {
     else { state.mappingsError = mappingResult.reason; state.mappingsAvailable = state.mappingsLoaded; unavailable.push(`mappings: ${mappingResult.reason.message}`); }
     populateFilters();
     if (unavailable.length) message(`Loaded ${assets.length} ItemIT assets. Some mapping data is unavailable (${unavailable.join('; ')}).`, 'error');
-    else { state.lastInventoryRefresh = new Date(); els['refresh-data'].title = `Last updated ${formatRefreshedAt(state.lastInventoryRefresh)}`; if (announce) { message('Data refreshed successfully', 'success'); setTimeout(() => { if (els.message.textContent === 'Data refreshed successfully') message(); }, 3000); } }
+    else { state.lastInventoryRefresh = new Date(); els['refresh-data'].title = `Inventory loaded ${formatRefreshedAt(state.lastInventoryRefresh)}`; if (announce) { message('Data refreshed successfully', 'success'); setTimeout(() => { if (els.message.textContent === 'Data refreshed successfully') message(); }, 3000); } }
   }
   } finally {
     state.isRefreshing = false; state.assetsLoading = false; state.mappingsLoading = false;
-    els['refresh-data'].disabled = refreshWorkflowRunning; els['refresh-data'].setAttribute('aria-busy', String(refreshWorkflowRunning)); els['refresh-data'].textContent = 'Refresh data'; els['refresh-indicator'].hidden = true; updateInventoryStatus();
+    els['refresh-data'].disabled = refreshWorkflowRunning; els['refresh-data'].setAttribute('aria-busy', String(refreshWorkflowRunning)); els['refresh-data'].textContent = refreshWorkflowRunning ? 'Synchronizing...' : 'Retrieve all data'; els['refresh-indicator'].hidden = true; updateInventoryStatus();
     render();
   }
 }
@@ -525,43 +565,56 @@ async function refreshWorkspace() {
   refreshWorkflowRunning = true;
   const reviewNavigationVersion = changeReview?.navigationVersion();
   let showPending = false;
-  els['refresh-data'].disabled = true; els['refresh-data'].setAttribute('aria-busy', 'true');
+  let completedJob = null;
+  els['refresh-data'].disabled = true; els['refresh-data'].setAttribute('aria-busy', 'true'); els['refresh-data'].textContent = 'Synchronizing...';
+  setInventoryStatus('Synchronizing data...', { loading: true });
   try {
     await startupPromise;
     let result;
     try {
       result = await runRefresh({ capability: async () => { try { return await refreshCapability(); } catch (error) { if (error.status === 404 || error.status === 403) return { available: false }; throw error; } }, start: startRefresh, status: getRefreshStatus,
-        onStatus: job => { const labels = { RUNNING: 'Starting refresh', SYNCING_ITEMIT: 'Synchronizing itemit', WAITING_FOR_SYNC: 'Waiting for scheduled synchronization', RETRIEVING_IFC: 'Retrieving IFC indexes', CHECKING_MAPPINGS: 'Detecting mapping changes', COMPLETED: 'Refresh completed', FAILED: 'Refresh failed' }; refreshSummary.textContent = labels[job.status] || `Refresh: ${job.status.replaceAll('_', ' ')}`; } });
+        onStatus: job => { setSyncStatuses(job); } });
     } catch (error) { if (error.status === 404) throw new Error('Refresh job status was lost, possibly after an API restart. Pending reviews will be reloaded; no new synchronization was started.'); throw error; }
+    completedJob = result.mode === 'job' ? result.job : null;
+    const ifcOutcome = result.mode === 'job' ? result.job.ifc_outcome : null;
+    if (ifcOutcome) { try { localStorage.setItem(IFC_REFRESH_KEY, JSON.stringify({ nonce: `${Date.now()}-${Math.random()}`, ifc: ifcOutcome.status, fragment: result.job.fragment_outcome?.status || 'FAILED' })); } catch { /* Storage may be unavailable. */ } }
     if (result.mode === 'job' && result.job.status === 'FAILED') throw new Error(result.job.warnings?.join(' ') || 'Source refresh failed. The previous workspace has been retained.');
-    await Promise.all([loadIfcData({ refresh: true }), refreshData({ announce: false })]);
-    if (state.ifcError || state.assetsError || state.collectionsError || state.mappingsError) throw new Error('Some source data could not be reloaded. Previous selections have been retained; check the connection and retry.');
+    if (ifcOutcome?.status === 'FAILED') {
+      state.ifcError = new Error('IFC synchronization failed; the displayed inventory may be out of date.');
+      els['index-state'].textContent = 'IFC inventory is stale';
+      await refreshData({ announce: false });
+    } else {
+      await Promise.all([loadIfcData({ refresh: true, revision: ifcOutcome?.revision }), refreshData({ announce: false })]);
+    }
+    try {
+      const rooms = await getRooms(); configureRooms(rooms.rooms); roomConfigurationStatus = 'ready';
+      populateFilters(); render();
+    } catch {
+      configureRoomsUnavailable(); roomConfigurationStatus = 'unavailable'; render();
+      throw new Error('Room information could not be refreshed. Mapping is restricted.');
+    }
+    if ((state.ifcError && ifcOutcome?.status !== 'FAILED') || state.assetsError || state.collectionsError || state.mappingsError) throw new Error('Some source data could not be reloaded. Previous selections have been retained; check the connection and retry.');
     showPending = true;
     if (result.mode === 'read-only') {
       changeReview?.setSourceWarning('Source synchronization was not run; current changes may be incomplete.');
-      let last = 'unknown';
-      try { last = (await getHealth()).last_successful_sync || 'unknown'; } catch { /* API unavailable */ }
-      refreshSummary.textContent = 'Source synchronization unavailable.';
+      setFragmentRegistration(null);
       message('Reloaded available data only; manual source synchronization is unavailable.', '');
     } else {
-      const job = result.job; const summary = job.summary || {};
+      const job = result.job; const summary = job.summary || {}; setSyncStatuses(job);
       changeReview?.setSourceWarning(job.status === 'COMPLETED' ? '' : 'Some source information could not be refreshed; detected changes may be incomplete.');
-      refreshSummary.textContent = `Refresh: ${job.status.replaceAll('_', ' ')}.`;
       message(job.status === 'COMPLETED' ? (summary.requiring_review ? `Data refreshed successfully. ${summary.requiring_review} mapping(s) require review.` : 'Data refreshed successfully. No new changes detected.') : 'Source refresh did not fully complete; see the summary.', job.status === 'COMPLETED' ? 'success' : 'error');
       if (job.status === 'COMPLETED' && summary.requiring_review === 0) setTimeout(() => { if (els.message.textContent === 'Data refreshed successfully. No new changes detected.') message(); }, 5000);
     }
   } catch (error) {
     changeReview?.setSourceWarning('Source refresh failed; detected changes may be incomplete.');
-    let last = 'unknown';
-    try { last = (await getHealth()).last_successful_sync || 'unknown'; } catch { /* Last sync could not be retrieved. */ }
-    refreshSummary.textContent = `Source refresh status unavailable; last successful itemit sync: ${last}. Data may not be current.`;
+    if (completedJob) setSyncStatuses(completedJob);
     message(error.message || 'Unable to refresh data.', 'error');
   } finally {
     try {
       if (showPending) await changeReview?.refreshCompleted(reviewNavigationVersion);
       else await changeReview?.reload();
     } finally {
-      refreshWorkflowRunning = false; els['refresh-data'].disabled = false; els['refresh-data'].setAttribute('aria-busy', 'false');
+      refreshWorkflowRunning = false; els['refresh-data'].disabled = false; els['refresh-data'].setAttribute('aria-busy', 'false'); els['refresh-data'].textContent = 'Retrieve all data';
     }
   }
 }
@@ -594,17 +647,14 @@ async function preselectRequestedIfc() {
   window.history.replaceState({}, '', url);
 }
 async function start() {
-  try { const result = await getRooms(); configureRooms(result.rooms); render(); } catch { roomConfigurationNotice.textContent = 'Room information is unavailable. New mappings are disabled.'; roomConfigurationNotice.hidden = false; }
+  try { const result = await getRooms(); configureRooms(result.rooms); roomConfigurationStatus = 'ready'; } catch { roomConfigurationStatus = 'unavailable'; }
+  render();
   try { maintenanceAuthorized = Boolean((await verificationCapability()).can_verify); } catch { maintenanceAuthorized = false; }
   try { resolutionAllowed = Boolean((await resolutionCapability()).can_unlink); } catch { resolutionAllowed = false; }
   if (!maintenanceAuthorized) message('Read-only mode: mapping writes are disabled or the API is unavailable.', '');
-  changeReview = setupChangeReview({ capability: verificationCapability, load: getPendingVerification, loadUnmapped: getUnmappedChanges, verify: verifyMapping, reloadSources: () => Promise.all([loadIfcData({ refresh: true }), refreshData({ announce: false })]), onRecords: rows => { pendingReviews = rows; renderIfcList(); renderAssets(); renderDisplayName(); },
+  changeReview = setupChangeReview({ capability: verificationCapability, load: getPendingVerification, verify: verifyMapping, reloadSources: () => Promise.all([loadIfcData({ refresh: true }), refreshData({ announce: false })]), onReviewAvailability: known => { reviewKnown = known; renderIfcList(); renderAssets(); }, onRecords: rows => { reviewKnown = true; pendingReviews = rows; renderIfcList(); renderAssets(); renderDisplayName(); },
     onManage: row => switchMode('single', () => { const indexed = state.indexes.get(row.model_key)?.elements.find(element => element.identity?.globalId === row.ifc_global_id); state.selectedIfc = indexed || { identity: { modelKey: row.model_key, globalId: row.ifc_global_id }, name: row.ifc_name || row.display_name || 'Unavailable IFC element', ifcType: row.detected_sources?.ifc?.ifc_type || row.verified_snapshots?.ifc?.ifc_type, _sourceMissing: true }; state.selectedAsset = state.assets.find(asset => asset.id === row.itemit_item_id) || { id: row.itemit_item_id, name: row.itemit_name || 'Unavailable itemit asset', _sourceMissing: true }; if ([...els.model.options].some(option => option.value === row.model_key)) els.model.value = row.model_key; render(); void loadManagement(identity(state.selectedIfc)); }),
-    resolutionCapability, unlink: unlinkMapping, remap: remapMapping,
-    candidates: row => ({
-      assets: state.assets.filter(asset => roomCompatibility(row.model_key, asset.current_location) === 'same' && asset.is_active !== false && !state.mappings.some(mapping => isActiveMapping(mapping) && mapping.itemit_item_id === asset.id)),
-      elements: [...state.indexes.entries()].filter(([model]) => roomCompatibility(model, row.detected_sources?.itemit?.current_location) === 'same').flatMap(([, index]) => index.elements.filter(element => isAvailableForNewMapping(element) && !isConfirmed(element)))
-    }) });
+  });
   const ifcRequest = loadIfcData();
   const inventoryRequest = refreshData({ announce: false });
   await Promise.all([ifcRequest, inventoryRequest]);

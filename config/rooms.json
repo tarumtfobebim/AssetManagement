@@ -1,8 +1,0 @@
-﻿{
-  "rooms": [
-    {"modelKey":"black","displayName":"Black Room","roomCode":"D108C","locationAliases":["Black Box"]},
-    {"modelKey":"white","displayName":"White Room","roomCode":"D108G","locationAliases":["White Box"]},
-    {"modelKey":"research","displayName":"Research Room","roomCode":"D108B","locationAliases":["Research Room"]},
-    {"modelKey":"foyer","displayName":"Foyer","roomCode":"D108","locationAliases":["Foyer"]}
-  ]
-}

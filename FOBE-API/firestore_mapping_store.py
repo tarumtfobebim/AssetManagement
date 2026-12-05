@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -16,6 +17,7 @@ COLLECTION_NAME = "ifc_item_mappings"
 HISTORY_COLLECTION = "ifc_item_mapping_history"
 ASSIGNMENT_COLLECTION = "ifc_item_mapping_assignments"
 LOGGER = logging.getLogger(__name__)
+_FIREBASE_APP_LOCK = threading.Lock()
 
 
 class MappingStoreUnavailable(RuntimeError):
@@ -119,15 +121,19 @@ class FirestoreMappingStore:
             import firebase_admin
             from firebase_admin import credentials, firestore
 
-            if not firebase_admin._apps:
-                options = {}
-                project_id = os.getenv("FOBE_FIREBASE_PROJECT_ID")
-                if project_id:
-                    options["projectId"] = project_id
-                credential_path = os.getenv("FOBE_FIREBASE_CREDENTIALS")
-                credential = credentials.Certificate(credential_path) if credential_path else None
-                firebase_admin.initialize_app(credential, options or None)
-            self._client = firestore.client()
+            # ``mapping_store()`` returns a short-lived store per request.
+            # Concurrent first requests must not race while creating Firebase's
+            # process-global default app.
+            with _FIREBASE_APP_LOCK:
+                if not firebase_admin._apps:
+                    options = {}
+                    project_id = os.getenv("FOBE_FIREBASE_PROJECT_ID")
+                    if project_id:
+                        options["projectId"] = project_id
+                    credential_path = os.getenv("FOBE_FIREBASE_CREDENTIALS")
+                    credential = credentials.Certificate(credential_path) if credential_path else None
+                    firebase_admin.initialize_app(credential, options or None)
+                self._client = firestore.client()
             return self._client
         except Exception as error:  # credentials and connectivity are deployment concerns
             LOGGER.exception("Firestore client initialization failed: %s: %s", type(error).__name__, error)
@@ -333,7 +339,8 @@ class FirestoreMappingStore:
             if data.get('verification_version', 0) != expected_version:
                 raise StaleVerification('Mapping was checked or verified concurrently; retry the check')
             previous_status = data.get('review_status') or data.get('verification_status')
-            result = compare_sources(data.get('verified_snapshots'), latest, available, previous_status)
+            result = compare_sources(data.get('verified_snapshots'), latest, available, previous_status,
+                                     data.get('detected_changes'), data.get('restored_sources'))
             if result['unavailable']:
                 for source in result['unavailable']:
                     result['changes'].extend(change for change in data.get('detected_changes', []) if change.get('source') == source)

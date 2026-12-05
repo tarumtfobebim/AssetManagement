@@ -6,8 +6,8 @@ import { spawn } from 'node:child_process';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const generatedPaths = [
-  'index.html', 'asset-mapping.html', 'model-view.html', 'assets', 'css', 'js', 'images', 'fragments',
-  'ifc-index', 'wasm', 'worker.mjs',
+  'index.html', 'asset-mapping.html', 'model-view.html', 'assets', 'css', 'js', 'images',
+  'wasm', 'worker.mjs',
 ];
 const buildDirectory = resolve(root, '.frontend-build');
 
@@ -60,7 +60,7 @@ for (const path of ['index.html', 'asset-mapping.html', 'assets']) {
   await copyIfPresent(resolve(buildDirectory, path), resolve(root, path));
 }
 
-for (const directory of ['fragments', 'ifc-index', 'wasm']) {
+for (const directory of ['wasm']) {
   await cp(resolve(root, 'public', directory), resolve(root, directory), {
     recursive: true,
   });

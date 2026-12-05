@@ -99,8 +99,12 @@ def database_with_inventory(tmp_path, monkeypatch):
         )""")
         conn.execute("INSERT INTO items (id, raw_json) VALUES (?, ?)", ("item-a", '{"id":"item-a","name":"Asset A"}'))
         conn.execute("INSERT INTO items (id, raw_json) VALUES (?, ?)", ("item-b", '{"id":"item-b","name":"Asset B"}'))
+        conn.execute('CREATE TABLE item_locations (item_id TEXT, location TEXT)')
+        conn.executemany('INSERT INTO item_locations VALUES (?, ?)', [('item-a', 'Foyer, D108'), ('item-b', 'Foyer, D108')])
     store = IsolatedFirestore()
     class Index:
+        def records(self):
+            return [{'model_key': 'building'}, {'model_key': 'foyer'}]
         def resolve_mapping_identity(self, model_key, ifc_global_id):
             return model_key, ifc_global_id
         def get(self, model_key, ifc_global_id):

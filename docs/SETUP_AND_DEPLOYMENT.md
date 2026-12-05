@@ -11,7 +11,7 @@ py -3.11 -m venv .venv
 Copy-Item .\.env.example .\.env
 ```
 
-Edit `.env` locally and keep it private. Set `ITEMIT_API_KEY`, `ITEMIT_USER_ID`, `ITEMIT_USER_TOKEN`, `ITEMIT_WORKSPACE_ID`, `FOBE_FIREBASE_PROJECT_ID` and `FOBE_FIREBASE_CREDENTIALS` as needed. `ITEMIT_BASE_URL`, rate and cache settings are optional; consult `.env.example`. `FOBE_ASSET_DB` defaults to `data/asset_sync.db`; `FOBE_UNMAPPED_CHANGE_DB` defaults to `data/unmapped_change_monitor.db`. Use only authorized data and do not copy credentials into Git or frontend configuration.
+Edit `.env` locally and keep it private. Set `ITEMIT_API_KEY`, `ITEMIT_USER_ID`, `ITEMIT_USER_TOKEN`, `ITEMIT_WORKSPACE_ID`, `FOBE_FIREBASE_PROJECT_ID` and `FOBE_FIREBASE_CREDENTIALS` as needed. `ITEMIT_BASE_URL`, rate and cache settings are optional; consult `.env.example`. `FOBE_ASSET_DB` defaults to `data/asset_sync.db`; `data/unmapped_change_monitor.db` is historical and is not required by mapped Change Review. Use only authorized data and do not copy credentials into Git or frontend configuration.
 
 The synchronizer creates its SQLite database on an authorized initial run: `.\.venv\Scripts\python.exe .\main.py`. It contacts itemit and writes local data; do not run it against production during testing. `ITEMIT_COLLECTION_SYNC_APPLY` controls applying collection membership changes.
 
@@ -50,12 +50,8 @@ The example uses safe defaults and comments out optional paths and deployment-on
 | `FOBE_MAPPING_ACTOR` | `main.py`, `mapping_actor`: audit label | `local-unverified`; optional and not an authenticated identity. |
 | `FOBE_MANUAL_SYNC_TIMEOUT_SECONDS` | `refresh_jobs.py`, `RefreshJobs._run`: synchronization/wait timeout | `1800`; optional. |
 | `FOBE_ASSET_DB` | `main.py` module initialization and `scripts/start_api.py`, `main`: SQLite inventory path | `<repository>/data/asset_sync.db`; optional. |
-| `FOBE_UNMAPPED_CHANGE_DB` | `main.py`, `unmapped_change_store`: informational monitoring database | `<repository>/data/unmapped_change_monitor.db`; optional; relative paths use repository root. |
-| `FOBE_IFC_INDEX_DIR` | `ifc_index_store.py`, `IfcIndexStore.__init__`: normal IFC lookups and Excel export fallback | `<repository>/public/ifc-index`; optional; a relative override resolves from the process working directory. |
-| `FOBE_PUBLISHED_IFC_INDEX_DIR` | `main.py`, `load_verification_bundle` and `export_mapped_assets_csv`: validated local bundle | Unset; optional but needed for local hash-validated verification without a URL; relative paths use repository root. |
-| `FOBE_PUBLISHED_IFC_INDEX_URL` | `load_verification_bundle`: remote published verification bundle | Unset; optional; the local bundle override takes precedence. Excel export reads a local bundle. |
-| `IFC_SOURCE_DIR` | `scripts/generate-ifc-index.mjs`, `main`: IFC source directory | `<repository>/ifc-source`; optional override. |
-| `IFC_INDEX_OUTPUT_DIR` | `scripts/generate-ifc-index.mjs`, module initialization: output directory | `<working directory>/public/ifc-index`; optional for controlled publishing. |
+| `IFC_SOURCE_DIR` | `scripts/generate_ifc_index.py`: IFC source directory | `<repository>/ifc-source`; optional override. |
+| `IFC_INDEX_OUTPUT_DIR` | `scripts/generate_ifc_index.py`: candidate output directory | `<repository>/.ifc-index-candidate`; optional override. |
 | `FOBE_API_HOST`, `FOBE_API_PORT` | `FOBE-API/scripts/start_api.py`: Windows API bind address and port | `127.0.0.1`, `8001`; set `8000` for local development. |
 | `FOBE_NODE_RED_TARGET` | `vite.config.js`: local `/api` proxy target | `http://127.0.0.1:1880`; optional and development-only. |
 | `GITHUB_TOKEN`, `REPO_OWNER`, `REPO_NAME` | `scripts/watch-tunnel.cjs`, `start`: publish runtime config | Unset; required for watcher GitHub publication. |
@@ -70,31 +66,17 @@ Vite's built-in `DEV` and `BASE_URL` are supplied by Vite; they are not user-con
 
 The active flow is external to this repository. Forward the methods, path and query string for the FastAPI endpoints listed in the technical guide; preserve request bodies and upstream status and content headers. For `/api/mapped-assets.csv`, forward `report` and `format`, and configure the HTTP Request node to return a **binary buffer** (`ret: "bin"`). Pass the buffer unchanged to HTTP Response with `Content-Type` and `Content-Disposition`. For cross-origin requests expose `Content-Disposition`, allow `Content-Type` and the necessary methods, and restrict allowed origins to the approved frontend. CORS is not authentication. Inspect existing HTTP In nodes before importing a flow; avoid duplicate active routes.
 
-## IFC publication and Pages
+## IFC and Pages
 
-`FOBE_PUBLISHED_IFC_INDEX_DIR=public/ifc-index` selects the local published verification bundle; relative paths resolve from the repository root and take precedence over `FOBE_PUBLISHED_IFC_INDEX_URL`. The bundle must include the five model keys and consistent counts, revisions, GlobalIds and SHA-256 hashes. Incomplete bundles are unavailable, not proof of deletion.
-
-Use the existing `npm run generate:ifc-index` only after confirming the IFC sources. It reads `<repository>/ifc-source` by default; `IFC_SOURCE_DIR` overrides this for isolated testing. The generator expects `building.ifc`, `foyer.ifc`, `black-room.ifc`, `white-room.ifc` and `research-room.ifc`. For a safe candidate, set `IFC_INDEX_OUTPUT_DIR` to a temporary directory, validate it with `local_index_bundle`, compare identities and obtain approval before publication. Refresh never processes raw IFC or regenerates models.
-
-`npm run build` intentionally replaces root Pages assets and copies `public/fragments`, `public/ifc-index`, `public/wasm` and `public/worker.mjs` to root. It preserves `config/backend.json`. Validate both IFC bundles and review any differences before a controlled build and deployment. The GitHub Pages base is `/AssetManagement/`. Never run a deployment build merely to test; use a separate Vite `--outDir` for validation.
-
-During an earlier cleanup audit, the root bundle lacked index hashes and contained seven invalid style-name identities. That is historical context, not the current bundle status. The later local audit verified SHA-256 hashes for all five indexes in both root and `public/ifc-index`; revalidate before each publication rather than assuming the copies remain identical. Review full bundle and mapping compatibility before an approved Pages build.
-
-Removed identities by model: building — `Concrete, Cast In Situ`, `Laminate, Ivory, Matte`, `Photoluminescent Green`; foyer — `Photoluminescent Green`; black — `Concrete, Cast In Situ`; white — `Concrete, Cast In Situ`, `Laminate, Ivory, Matte`; research — none. These labels are material/style names, not valid IFC GlobalIds.
-
-Start the configured Quick Tunnel and `npm run watch:tunnel` only on the intended host. The watcher validates `/api/health`, updates public runtime configuration and may publish it using `GITHUB_TOKEN`, `REPO_OWNER`, `REPO_NAME` and optional `GITHUB_BRANCH`. `TUNNEL_LOG_PATH` defaults to `logs/tunnel.log`. Keep tokens private; do not tunnel an internal maintenance listener.
+IFC synchronization reads the configured source directory into SQLite. Fragment conversion remains manual; place corresponding fragments in the fragment source directory. The Pages frontend retrieves inventory and fragments through the backend. The build retains WASM and worker resources and preserves `config/backend.json`; use the `/AssetManagement/` base path. A filename or hash alone does not prove geometric correspondence.
 
 ## Scheduled tasks and recovery
 
-`scripts/run_sync.cmd` is the synchronization launcher. `FOBE-API/scripts/install_api_task.ps1` optionally creates the API startup task; inspect the target machine's existing tasks and paths before making changes. Do not schedule duplicate synchronization runs. The lock and successful-run marker protect manual refresh during a scheduled run; do not remove a lock without confirming its owner has stopped.
+The `FOBE Asset Management` controller supervises FastAPI and the tunnel watcher. It schedules the coordinated refresh for Monday 04:00 Asia/Kuala_Lumpur and catches up missed occurrences. The backend runs ItemIT inventory and profiles, IFC synchronization, fragment snapshotting and mapping comparison. Completion requires all stages; occurrence state is durable, retries are bounded to six with backoff, and successful ItemIT data is reused when safe. `scripts\sync_now.bat` requests a coordinated manual refresh. The next actual weekly execution remains pending observation.
 
-The synchronizer uses `data/asset_sync.lock` and an OS-held `data/asset_sync.lock.guard` to serialize recovery. A lock with a provably dead owner or a different recorded process creation identity is archived as `asset_sync.lock.stale-<id>` before acquiring a new lock. Access-denied, malformed or otherwise uncertain ownership fails closed. Legacy records without a process creation identity are not automatically recovered while their PID is alive, even if it may have been reused; investigate manually. Lock age alone is not sufficient. Manual refresh can launch the guarded synchronizer when it detects a provably stale lock; otherwise it waits for a confirmed successful run. The guard file may persist between runs; its presence does not mean synchronization is active. Successful synchronization exits `0`; an active or uncertain lock exits `75`; other failures exit `1`. A scheduled skip is not a successful synchronization record. Avoid running older synchronizer versions that do not honor the recovery guard alongside the current version. Restart FastAPI to load changes to the manual-refresh logic.
+The ItemIT synchronization lock and guard serialize runs. Stale recovery requires a provably dead or replaced process identity; unknown ownership fails closed. Never remove an active or uncertain lock. Preserve all source files, fragment snapshots, Firestore records and local databases.
 
-Back up SQLite with its online backup mechanism, or copy it while all writers are stopped. Preserve Firestore mappings, reservations and archives according to institutional policy. Back up the monitoring database independently: deleting it loses informational history and baselines. If the three Firestore collections are intentionally cleared, stop all users of the monitoring database, check for SQLite WAL/SHM/journal files, and preserve the old monitor before starting a fresh baseline; never delete `asset_sync.db` as part of that reset.
-
-For a deliberate isolated reset after stopping FastAPI and other monitor users, inspect `Get-Item .\data\unmapped_change_monitor.db*` and make sure no WAL/SHM/journal files remain. Preserve the monitor under a new, unused filename with `Move-Item -LiteralPath .\data\unmapped_change_monitor.db -Destination .\data\unmapped_change_monitor.backup.db`. This does not clear Firestore; it resets only the monitor's informational baseline and history in the newly created database. Preserve the backup and choose a different destination if it exists.
-
-The separate legacy maintenance gateway has been retired. The legacy SQLite-to-Firestore migration tool can write data with `--apply`; do not run it without a separate reviewed migration plan.
+Before upgrades or rollback, stop the controller and all writers after active refreshes finish. Back up `asset_sync.db` and `ifc_sync.db` with the SQLite backup API, together with `.env`, the fragment store and Firestore backup under access-controlled storage. Confirm backup integrity and revision association. Restore matching backups only while writers are stopped; restoration discards later database changes and must be coordinated with Firestore and fragment snapshots. Do not reset historical monitoring data during an ordinary upgrade.
 
 ## Troubleshooting
 
@@ -107,48 +89,9 @@ The separate legacy maintenance gateway has been retired. The legacy SQLite-to-F
 
 # Windows single-task startup (implementation under validation)
 
-The `FOBE Asset Management` startup task is designed to run `scripts\start_all.bat` in the foreground. It was observed running on the personal development computer; this does not confirm installation or acceptance on the FOBE workstation. Its controller supervises the existing FastAPI launcher and tunnel watcher; Node-RED and Cloudflare remain the teammate's responsibility. The controller uses Monday 04:00 Asia/Kuala_Lumpur and reads the existing `sync_runs` completion marker to satisfy the latest due occurrence. Successful manual synchronization after the due time can satisfy it. It does not use seven days after the last run. The existing itemit lock and `run_sync.cmd` remain in use. No new scheduling environment variables are required.
+The `FOBE Asset Management` startup task is designed to run `scripts\start_all.bat` in the foreground. It was observed running on the personal development computer; this does not confirm installation or acceptance on the FOBE workstation. Its controller supervises the existing FastAPI launcher and tunnel watcher; Node-RED and Cloudflare remain the teammate's responsibility. The controller uses Monday 04:00 Asia/Kuala_Lumpur and records the complete coordinated workflow by due occurrence. A successful manual ItemIT run after the due time can satisfy its ItemIT stage, while IFC, fragments and comparison still run. It does not use seven days after the last run. The existing ItemIT lock remains in use; `run_sync.cmd` is a standalone compatibility launcher, not the coordinated scheduler. No new scheduling environment variables are required.
 
 The deployment branch also supplies `scripts\install_startup_task.bat`, which directly registers an ONLOGON task and is not a preview. The separate `FOBE-API\scripts\install_sync_task.ps1` registers a weekly task; do not run it alongside the controller schedule without first resolving duplicate ownership. Neither script was executed during the merge.
-
-### Change monitoring database upgrade and rollback
-
-Plan a maintenance window. Stop every mapping writer, FastAPI instance, refresh worker and synchronizer, including external clients; wait for any in-flight synchronization to finish and confirm the lock owner has exited. Do not delete a lock whose owner is active or uncertain. Back up both databases and any matching WAL/SHM sidecars together while all writers are stopped. For the combined task, an authorized operator can run the following in PowerShell from the repository root after confirming the task name and other writer ownership:
-
-```powershell
-schtasks /Change /TN "FOBE Asset Management" /Disable
-.\scripts\stop_all.bat
-# Confirm all writers and the synchronization lock owner have stopped before continuing.
-$backupDir = Join-Path $env:USERPROFILE ('FOBE-sqlite-backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
-Get-ChildItem .\data -File | Where-Object { $_.Name -match '^(asset_sync|unmapped_change_monitor)\.db(-wal|-shm)?$' } | Copy-Item -Destination $backupDir
-Get-ChildItem $backupDir | Select-Object Name, Length
-```
-
-Confirm that both `.db` files and every sidecar present in `data` are in the backup. Preserve the whole directory. Deploy the reviewed application code, re-enable and start the task, and inspect `scripts\check_services.bat`, FastAPI `/health` and application logs. The monitoring tables are initialized by the application on first monitoring use; the ItemIT observation and checkpoint tables are initialized at the next **successful** synchronization, and collection snapshots only during complete applied membership synchronization. Do not initiate a synchronization merely to perform the upgrade without the operator's authorization. Check the actual database schemas after the corresponding operation with:
-
-```powershell
-.\.venv\Scripts\python.exe -c "import sqlite3; c=sqlite3.connect('file:data/unmapped_change_monitor.db?mode=ro',uri=True); print('monitor integrity:',c.execute('pragma integrity_check').fetchone()[0]); print('tables:',list(c.execute('pragma table_list'))); print('current columns:',list(c.execute('pragma table_info(informational_current)')))"
-.\.venv\Scripts\python.exe -c "import sqlite3; c=sqlite3.connect('file:data/asset_sync.db?mode=ro',uri=True); print('inventory integrity:',c.execute('pragma integrity_check').fetchone()[0]); print('tables:',list(c.execute('pragma table_list')))"
-```
-
-For rollback, first disable the task again, request controller shutdown, and confirm **all** database writers and lock owners are stopped. Restore the previous application version and move the current database files and sidecars to a separate protected incident directory. Copy the complete original backup set, including sidecars, back into `data`; never combine a database from one backup with WAL/SHM files from another. Verify integrity before re-enabling and restarting the previously approved services. Restoring a database backup also rolls back data recorded after that backup; coordinate any newer mappings and Firestore state before doing so. Do not execute this procedure against production during development.
-
-```powershell
-schtasks /Change /TN "FOBE Asset Management" /Disable
-.\scripts\stop_all.bat
-# Confirm all writers and the synchronization lock owner have stopped.
-# Set $backupDir to the verified backup directory from the upgrade.
-if (-not (Test-Path (Join-Path $backupDir 'asset_sync.db')) -or -not (Test-Path (Join-Path $backupDir 'unmapped_change_monitor.db'))) { throw 'Both verified backup databases are required; rollback stopped.' }
-$incidentDir = Join-Path $env:USERPROFILE ('FOBE-sqlite-incident-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-New-Item -ItemType Directory -Path $incidentDir -Force | Out-Null
-Get-ChildItem .\data -File | Where-Object { $_.Name -match '^(asset_sync|unmapped_change_monitor)\.db(-wal|-shm)?$' } | Move-Item -Destination $incidentDir
-Get-ChildItem $backupDir -File | Where-Object { $_.Name -match '^(asset_sync|unmapped_change_monitor)\.db(-wal|-shm)?$' } | Copy-Item -Destination .\data
-# Run the read-only integrity commands above and verify the restored code first.
-schtasks /Change /TN "FOBE Asset Management" /Enable
-schtasks /Run /TN "FOBE Asset Management"
-.\scripts\check_services.bat
-```
 
 Preview only, without changing Task Scheduler:
 
@@ -160,7 +103,7 @@ Before installation, export the existing `FOBE API Server` and `FOBE Asset Synch
 
 After the old services and watcher are safely retired and migration is explicitly approved, installation is requested with `scripts\install_startup_task.ps1 -Apply`. `-Replace` additionally permits replacing the new task. The installer does not migrate, disable, stop or remove old services. To roll back, stop the new controller with `scripts\stop_all.bat`, disable the new task, and restore or re-enable the previously exported tasks and identified watcher launcher. Confirm an active synchronization is complete before changing process ownership.
 
-Manual commands: `scripts\start_all.bat` runs the controller in the foreground; `scripts\check_services.bat` reports status; `scripts\stop_all.bat` requests shutdown; and `scripts\sync_now.bat` invokes the existing synchronization launcher. These commands are operational: do not run them against a live installation until migration is approved. The stop request waits while the synchronization lock exists; investigate uncertain or stale locks rather than removing them by age.
+Manual commands: `scripts\start_all.bat` runs the controller in the foreground; `scripts\check_services.bat` reports status; `scripts\stop_all.bat` requests shutdown; and `scripts\sync_now.bat` requests the coordinated backend refresh. These commands are operational: do not run them against a live installation until migration is approved. The stop request waits while the synchronization lock exists; investigate uncertain or stale locks rather than removing them by age.
 
 The controller uses Windows job ownership for API and watcher descendants. Manual refresh synchronization is configured to break away from that job, so controller failure does not forcibly terminate that synchronization. Service-manager and child supervisor output logs use bounded rotation. Isolated Windows tests cover manual-refresh and standalone synchronization shutdown, controller crash and recovery, and SQLite integrity. Installer safeguards and a manual rollback sequence have been simulated with mocked task definitions. The actual startup account, migration and desktop restart still require controlled deployment acceptance; the runbook is manual and does not automatically restore task settings on failure.
 
@@ -201,10 +144,16 @@ Start-ScheduledTask -TaskName 'FOBE API Server'
 
 After rollback, verify the restored synchronization task's actual trigger against the exported definition; do not assume its frequency. If the old tasks were removed, use the exported XML with `Register-ScheduledTask` and supply the original authorized account and password interactively; validate its principal before enabling it. No automatic script in this project stops the legacy watcher because its ownership and restart method must be verified on the target computer.
 
-The controller passes the scheduled occurrence to `run_sync.cmd --scheduled-due <ISO-8601-time>`. After acquiring the existing sync lock, `main.py` reads the completed-run marker again before contacting itemit. If a manual run already satisfied that occurrence, it exits **76** without contacting itemit or recording another success. Existing meanings remain 0 (completed), 75 (busy or uncertain lock), and 1 (failed). Ordinary manual runs do not use the scheduled-occurrence check. The controller rechecks history after every outcome.
+The controller submits the scheduled occurrence to the running FastAPI refresh coordinator, which passes `--scheduled-due <ISO-8601-time>` to the ItemIT synchronizer. After acquiring the existing sync lock, `main.py` reads the completed-run marker again before contacting itemit. If a manual run already satisfied that occurrence, it exits **76** without contacting itemit or recording another success. Existing meanings remain 0 (completed), 75 (busy or uncertain lock), and 1 (failed). Ordinary manual runs do not use the scheduled-occurrence check. The controller rechecks history after every outcome.
 
 
 Before controlled deployment acceptance, verify: the authorized account can run without login and access Python, Node.js, `.env`, Firebase credentials, SQLite and logs; `TUNNEL_LOG_PATH` points to the teammate's current Cloudflare log; identify and retire the existing watcher launcher only with approval; confirm Node-RED and FastAPI upstream ports; ensure only one GitHub endpoint publisher exists; export the existing task definitions; rehearse the documented manual rollback; and verify service health and the weekly schedule after a desktop restart. An XML task export does not contain saved account passwords.
 
 
-Deploy `config/rooms.json` with FastAPI and forward Node-RED `GET /api/rooms` to FastAPI `GET /rooms`. Restart or reload clients after updating it; invalid configuration blocks mappings. Verify gateway routing with the teammate before deployment.
+Forward Node-RED `GET /api/rooms` to FastAPI `GET /rooms`. Room associations are computed from the current IFC model inventory and synchronized ItemIT location values; missing or ambiguous matches block mapping. Deploy `scripts/room_matching_experiment.py` with the backend because the resolver imports it at runtime. Verify gateway routing with the teammate before deployment.
+
+## SQLite IFC and fragment configuration
+
+SQLite is the application inventory provider. Optionally configure `IFC_SOURCE_DIR`, `FOBE_IFC_SYNC_DB`, `FOBE_FRAGMENT_SOURCE_DIR` and `FOBE_FRAGMENT_STORE_DIR`; defaults are `ifc-source/`, `data/ifc_sync.db`, `fragment-source/` and `data/fragment-store/`. Use forward slashes in Windows `.env` paths to avoid escape interpretation. Associate each manually converted `.frag` with the same IFC filename stem. Do not copy preview databases to production.
+
+The gateway must forward revision inventory and fragment metadata/binary routes, queries, response headers and `X-IFC-Revision`; see the technical guide. Local direct and gateway checks do not establish faculty workstation readiness. Keep a single FastAPI worker and validate model rendering, retrieval and failure recovery on the target machine before cutover. IFC-to-fragment conversion is manual, and hashes do not prove geometric correspondence.

@@ -1,10 +1,12 @@
 /* Generate trusted, read-only mapping indexes from IFC STEP source files.
  * This deliberately never emits Fragments local IDs and never writes mappings. */
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { basename, dirname, resolve } from 'node:path';
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { basename, dirname, extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { IFC2X3, IFC4, IFC4X3 } from 'web-ifc';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 
 const schemaVersion = '1.0';
 const outputDirectory = resolve(process.env.IFC_INDEX_OUTPUT_DIR || resolve(process.cwd(), 'public', 'ifc-index'));
@@ -14,6 +16,24 @@ const defaultModels = [
   ['black', 'Black Room', 'black-room.ifc'], ['white', 'White Room', 'white-room.ifc'],
   ['research', 'Research Room', 'research-room.ifc']
 ];
+
+// Discovery is opt-in while existing persisted mappings still use legacy keys.
+// The filename is the identity; normalization is used only to reject collisions.
+export async function discoverIfcModels(directory) {
+  const entries = await readdir(directory, { withFileTypes: true });
+  const files = entries.filter(entry => entry.isFile() && extname(entry.name).toLowerCase() === '.ifc');
+  const seen = new Set();
+  const models = files.map(({ name }) => {
+    const key = name.slice(0, -extname(name).length);
+    if (!key || key === '.' || key === '..' || /[<>:"/\\|?*\x00-\x1f]/u.test(key) || /[. ]$/u.test(key)) throw new Error(`Unsafe IFC filename: ${name}`);
+    const collisionKey = key.normalize('NFKC').toLocaleLowerCase('en-US');
+    if (seen.has(collisionKey)) throw new Error(`Conflicting IFC model filename: ${name}`);
+    seen.add(collisionKey);
+    return [key, key, name];
+  });
+  if (!models.length) throw new Error('No IFC source files found');
+  return models.sort((a, b) => a[0].localeCompare(b[0], 'en'));
+}
 
 function splitArgs(text) {
   const values = []; let start = 0; let depth = 0; let quoted = false;
@@ -33,7 +53,7 @@ function classify(ifcType, name, description, objectType) {
   if (/^IFC(AIRTERMINAL|AUDIOVISUALAPPLIANCE|BOILER|CHILLER|CONTROLLER|DISTRIBUTIONBOARD|ELECTRICAPPLIANCE|ELECTRICMOTOR|FAN|FILTER|FLOWMETER|PUMP|SENSOR|SWITCHINGDEVICE|TRANSFORMER|UNITARYEQUIPMENT|VALVE|LIGHTFIXTURE|FURNISHINGELEMENT)$/i.test(ifcType) || /\b(computer|monitor|table|chair|desk|cabinet|storage|projector|display|screen|printer|scanner|server|switch|router|pump|fan|sensor|controller|boiler|chiller|transformer|valve|panel|equipment|device|appliance|unit)\b/i.test(source)) return { classification: 'LIKELY_ASSET', reason: 'ifc-type-or-name' };
   return { classification: 'NEEDS_REVIEW', reason: 'insufficient-asset-evidence' };
 }
-export function indexIfc(source, modelKey) {
+export function indexIfc(source, modelKey, attributes) {
   const schemaName = /FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'/i.exec(source)?.[1]?.toUpperCase();
   const schema = schemaName === 'IFC2X3' ? IFC2X3 : schemaName === 'IFC4' ? IFC4 : schemaName?.startsWith('IFC4X3') ? IFC4X3 : null;
   if (!schema) throw new Error(`Unsupported or missing IFC schema: ${schemaName || 'unknown'}`);
@@ -49,18 +69,27 @@ export function indexIfc(source, modelKey) {
     if (!globalId || !/^[0-3][0-9A-Za-z_$]{21}$/.test(globalId)) throw new Error(`Invalid IFC GlobalId in ${modelKey}: ${ifcType}`);
     if (seen.has(globalId)) throw new Error(`Duplicate IFC GlobalId in ${modelKey}: ${globalId}`);
     seen.add(globalId);
-    const name = stepString(args[2]); const description = stepString(args[3]); const objectType = stepString(args[4]);
-    // IFC product tags are conventionally the final scalar attribute. Keep
-    // it only when it is an actual STEP string, never a local numeric ID.
-    const tag = stepString(args.at(-1));
-    elements.push({ identity: { modelKey, globalId, stableKey: `${modelKey}:${globalId}` }, name, ifcType, description, objectType, tag, room: null, roomSource: 'NOT_INDEXED', identifyingProperties: {}, candidate: classify(ifcType, name, description, objectType) });
+    const extracted = attributes?.[globalId];
+    if (!extracted || extracted.ifcType !== ifcType) throw new Error(`IFC attribute extraction missing or inconsistent in ${modelKey}: ${globalId}`);
+    const { name, description, objectType, tag, ...additional } = extracted;
+    delete additional.ifcType;
+    elements.push({ identity: { modelKey, globalId, stableKey: `${modelKey}:${globalId}` }, name, ifcType, description, objectType, tag, room: null, roomSource: 'NOT_INDEXED', identifyingProperties: {}, candidate: classify(ifcType, name, description, objectType), ...additional });
   }
   return elements.sort((left, right) => (left.name || '').localeCompare(right.name || '') || left.identity.globalId.localeCompare(right.identity.globalId));
 }
 async function main() {
+  const discover = process.env.IFC_DISCOVER_MODELS === '1';
+  if (discover && !process.env.IFC_INDEX_OUTPUT_DIR) throw new Error('Discovered models require an explicitly configured isolated IFC_INDEX_OUTPUT_DIR');
+  const pathIdentity = path => process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
+  if (discover && [resolve(process.cwd(), 'public', 'ifc-index'), resolve(process.cwd(), 'ifc-index')].map(pathIdentity).includes(pathIdentity(outputDirectory))) throw new Error('Discovered models cannot overwrite published index bundles');
+  const models = discover ? await discoverIfcModels(defaultSource) : defaultModels;
   await mkdir(outputDirectory, { recursive: true }); const manifestModels = [];
-  for (const [key, name, sourceFile] of defaultModels) {
-    const sourcePath = resolve(defaultSource, sourceFile); const source = await readFile(sourcePath, 'utf8'); const elements = indexIfc(source, key);
+  for (const [key, name, sourceFile] of models) {
+    const sourcePath = resolve(defaultSource, sourceFile); const source = await readFile(sourcePath, 'utf8');
+    const localPython = resolve(dirname(fileURLToPath(import.meta.url)), '..', '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+    const python = process.env.IFC_PROPERTY_PYTHON || (existsSync(localPython) ? localPython : 'python');
+    const properties = JSON.parse(execFileSync(python, [resolve(dirname(fileURLToPath(import.meta.url)), 'extract-ifc-display-properties.py'), sourcePath], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }));
+    const elements = indexIfc(source, key, properties);
     if (!elements.length) throw new Error(`${sourcePath} produced no stable IFC GlobalIds; it was not accepted.`);
     const file = `${key}.index.json`; const index = { schemaVersion, generatedAt: new Date().toISOString(), generator: 'fobe-ifc-step-indexer-v1', modelKey: key, sourceFile: basename(sourcePath), sourceSha256: createHash('sha256').update(source).digest('hex'), elementCount: elements.length, stableIdentityCount: elements.length, elements };
     const indexJson = JSON.stringify(index); await writeFile(resolve(outputDirectory, file), indexJson, 'utf8'); manifestModels.push({ key, name, file, sourceSha256: index.sourceSha256, indexSha256: createHash('sha256').update(indexJson).digest('hex'), elementCount: elements.length });
@@ -69,4 +98,8 @@ async function main() {
   const manifest = { schemaVersion, generatedAt: new Date().toISOString(), generator: 'fobe-ifc-step-indexer-v1', models: manifestModels };
   await writeFile(resolve(outputDirectory, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8'); console.log(`Wrote ${resolve(outputDirectory, 'manifest.json')}`);
 }
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch(error => { console.error(error.message); process.exitCode = 1; });
+// Retained temporarily for legacy unit tests; publishing uses the Python generator.
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  console.error('This legacy generator is retired. Use npm run generate:ifc-index.');
+  process.exitCode = 1;
+}

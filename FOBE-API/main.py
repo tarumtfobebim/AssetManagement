@@ -8,11 +8,11 @@ import sys
 from datetime import datetime, timezone
 from contextlib import contextmanager
 from pathlib import Path
-from room_resolution import room_compatibility, resolve_location, load_registry, RoomRegistryError
+from room_resolution import RoomRegistryError, automatic_room_candidates, automatic_compatibility
 from typing import Literal
 
 from fastapi import FastAPI, Header, HTTPException, Query, Response, status
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
@@ -35,20 +35,127 @@ from firestore_mapping_store import (
 from mapping_change_detection import source_revision
 from matching import filter_candidates, normalize_asset, normalize_ifc_element
 from display_name import default_display_name, resolved_display_name
-from ifc_index_store import IfcIndexError, IfcIndexStore, published_index_bundle, local_index_bundle
+from ifc_index_store import IfcIndexError, normalise_ifc_element
 from mapped_assets_service import MappedAssetsService
 from asset_reports import build_reports, csv_bytes
 from excel_reports import workbook_bytes
 from refresh_jobs import RefreshJobs, RefreshBusy
-from unmapped_change_store import UnmappedChangeStore
+from ifc_sync import IfcInventory, IfcSyncError, IfcSynchronizer
+from fragment_store import FragmentStore
+from sqlite_ifc_provider import SqliteIfcProvider, request_revision, UNAVAILABLE_REVISION
+from storage.run_lock import SyncRunLock, SyncAlreadyRunning
+from storage.itemit_profiles import public_profile
+from storage.database_config import asset_database_path, connect_sqlite
+import asyncio
+import re
 
-DATABASE_PATH = Path(
-    os.getenv(
-        "FOBE_ASSET_DB",
-        Path(__file__).resolve().parent.parent / "data" / "asset_sync.db",
-    )
-)
+DATABASE_PATH = asset_database_path()
 app = FastAPI(title="FOBE API", version="0.1.0")
+
+
+@app.on_event('startup')
+def revalidate_fragments_on_startup():
+    # Local validation only: no ItemIT synchronization or Firestore access.
+    FragmentStore().revalidate_existing()
+
+
+def ifc_inventory_reader():
+    """Open only an existing IFC database; read endpoints never initialize it."""
+    inventory = IfcInventory()
+    if not inventory.path.is_file():
+        raise HTTPException(status_code=503, detail='IFC inventory is unavailable')
+    return inventory
+
+
+@app.get('/ifc/revisions/active')
+def active_ifc_revision(response: Response):
+    inventory = ifc_inventory_reader()
+    try:
+        revision = inventory.active_revision()
+        if not revision: raise IfcSyncError('No successful revision')
+        models = inventory.models(revision)
+        with inventory.connect() as conn:
+            run = conn.execute("SELECT completed_at,status FROM ifc_sync_runs WHERE revision=? AND status IN ('SUCCESS','UNCHANGED') ORDER BY completed_at DESC LIMIT 1", (revision,)).fetchone()
+        response.headers['Cache-Control'] = 'no-store'
+        return {'revision': revision, 'models': [{'modelKey': row['model_key'], 'sourceFile': row['source_file'], 'sourceSha256': row['source_sha256'], 'elementCount': row['element_count'], 'extractionVersion': row['extraction_version']} for row in models],
+                'lastSuccessfulSync': run['completed_at'] if run else None}
+    except (sqlite3.Error, IfcSyncError, OSError):
+        raise HTTPException(status_code=503, detail='IFC inventory is unavailable')
+
+
+@app.get('/ifc/revisions/{revision}/models/{model_key}')
+def ifc_revision_model(revision: str, model_key: str, response: Response):
+    if not re.fullmatch(r'[a-f0-9]{64}', revision) or not model_key or model_key in ('.', '..') or re.search(r'[<>:"/\\|?*\x00-\x1f]', model_key):
+        raise HTTPException(status_code=400, detail='Invalid IFC revision or model identity')
+    inventory = ifc_inventory_reader()
+    try:
+        result = inventory.index(model_key, revision)
+    except IfcSyncError:
+        raise HTTPException(status_code=404, detail='IFC model or revision not found')
+    except (sqlite3.Error, OSError):
+        raise HTTPException(status_code=503, detail='IFC inventory is unavailable')
+    response.headers['Cache-Control'] = 'private, max-age=31536000, immutable'
+    return result
+
+
+@app.get('/ifc/sync-status')
+def ifc_sync_status(response: Response):
+    inventory = ifc_inventory_reader()
+    try:
+        revision = inventory.active_revision()
+        with inventory.connect() as conn:
+            run = conn.execute('SELECT status,started_at,completed_at,revision,error_code FROM ifc_sync_runs ORDER BY started_at DESC LIMIT 1').fetchone()
+        if not revision and not run: raise IfcSyncError('No synchronization')
+        response.headers['Cache-Control'] = 'no-store'
+        # The active revision remains readable even when a later source
+        # synchronization failed.  Callers must not infer fragment state from
+        # this inventory status.
+        inventory_status = ('UNAVAILABLE' if not revision else
+                            'SYNCHRONIZATION_REQUIRED' if run and run['status'] == 'FAILED' else
+                            'AVAILABLE')
+        return {'activeRevision': revision, 'lastAttempt': dict(run) if run else None,
+                'inventoryStatus': inventory_status}
+    except (sqlite3.Error, IfcSyncError, OSError):
+        raise HTTPException(status_code=503, detail='IFC synchronization status is unavailable')
+
+
+def fragment_metadata(revision, model_key, version=None):
+    if not re.fullmatch(r'[a-f0-9]{64}', revision) or not model_key or model_key in ('.', '..') or re.search(r'[<>:"/\\|?*\x00-\x1f]', model_key) or (version is not None and not re.fullmatch(r'[a-f0-9]{64}', version)):
+        raise HTTPException(status_code=400, detail='Invalid IFC revision, model identity or fragment version')
+    store = FragmentStore(ifc_inventory_reader())
+    try:
+        with store.inventory.connect() as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ifc_fragment_associations'").fetchone():
+                raise HTTPException(status_code=404, detail='Fragment association not found')
+        return store, store.metadata(revision, model_key, version)
+    except IfcSyncError:
+        raise HTTPException(status_code=404, detail='Fragment association not found')
+    except (sqlite3.Error, OSError):
+        raise HTTPException(status_code=503, detail='Fragment information is unavailable')
+
+
+@app.get('/ifc/revisions/{revision}/models/{model_key}/fragment/metadata')
+def get_fragment_metadata(revision: str, model_key: str, response: Response, version: str | None = None):
+    _, row = fragment_metadata(revision, model_key, version)
+    response.headers['Cache-Control'] = 'no-store' if version is None else 'private, max-age=31536000, immutable'
+    return {'revision': row['revision'], 'modelKey': row['model_key'], 'version': row['version'],
+            'filename': row['filename'], 'fragmentSha256': row['fragment_sha256'], 'ifcSourceSha256': row['ifc_source_sha256'],
+            'size': row['file_size'], 'associationStatus': row['status'], 'available': row['fragment_sha256'] is not None,
+            'previous': row.get('previous'), 'createdAt': row['created_at'], 'attemptStatus': row.get('attempt_status'),
+            'isCurrent': version is None and row.get('attempt_status') == 'SUCCESS'}
+
+
+@app.get('/ifc/revisions/{revision}/models/{model_key}/fragment')
+def get_fragment_binary(revision: str, model_key: str, version: str | None = None, if_none_match: str | None = Header(default=None)):
+    if version is None: raise HTTPException(status_code=400, detail='An immutable fragment version is required')
+    store, row = fragment_metadata(revision, model_key, version)
+    try: path = store.binary(row)
+    except (IfcSyncError, OSError): raise HTTPException(status_code=404, detail='Fragment unavailable')
+    etag = f'"{row["fragment_sha256"]}"'
+    headers = {'ETag': etag, 'Cache-Control': 'private, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff'}
+    if if_none_match and (if_none_match.strip() == '*' or etag in [part.strip() for part in if_none_match.split(',')]):
+        return Response(status_code=304, headers=headers)
+    return FileResponse(path, media_type='application/octet-stream', headers=headers)
 
 @app.exception_handler(RoomRegistryError)
 async def room_registry_error(request, exc):
@@ -56,10 +163,47 @@ async def room_registry_error(request, exc):
 
 @app.get('/rooms')
 def get_rooms():
-    return {'rooms': load_registry()}
+    return {'rooms': current_rooms()}
+
+def current_rooms():
+    try:
+        with database() as conn:
+            locations = [row[0] for row in conn.execute('SELECT l.location FROM items i LEFT JOIN item_locations l ON l.item_id=i.id WHERE i.is_active=1')]
+    except sqlite3.Error as exc:
+        raise RoomRegistryError('Location inventory unavailable') from exc
+    store = IFC_INDEX_STORE
+    try:
+        return automatic_room_candidates({row['model_key'] for row in store.records()}, locations)
+    except IfcIndexError as error:
+        raise RoomRegistryError('IFC model inventory unavailable') from error
 MAPPING_STORE_FACTORY = FirestoreMappingStore
-IFC_INDEX_STORE = IfcIndexStore()
-UNMAPPED_CHANGE_STORE_FACTORY = UnmappedChangeStore
+IFC_INDEX_STORE = SqliteIfcProvider()
+
+
+@app.middleware('http')
+async def pin_ifc_revision(request, call_next):
+    revision = None
+    guard = None
+    if isinstance(IFC_INDEX_STORE, SqliteIfcProvider):
+        guarded_writes = {'/mappings', '/mappings/verify', '/mappings/establish-baseline', '/mappings/remap', '/mappings/unlink'}
+        if request.method == 'POST' and request.url.path in guarded_writes:
+            guard = SyncRunLock(IFC_INDEX_STORE.inventory.path.with_suffix('.lock'))
+            try: await asyncio.to_thread(guard.__enter__)
+            except SyncAlreadyRunning:
+                return JSONResponse(status_code=409, content={'detail': 'IFC synchronization is running; retry after it completes.'})
+        revision = UNAVAILABLE_REVISION
+        try: revision = await asyncio.to_thread(IFC_INDEX_STORE.active_revision)
+        except IfcIndexError: pass
+        if guard is not None:
+            expected = request.headers.get('X-IFC-Revision')
+            if revision is UNAVAILABLE_REVISION or not expected or expected != revision:
+                await asyncio.to_thread(guard.__exit__, None, None, None)
+                return JSONResponse(status_code=409, content={'detail': 'IFC inventory changed or is unavailable. Refresh before modifying mappings.'})
+    token = request_revision.set(revision)
+    try: return await call_next(request)
+    finally:
+        request_revision.reset(token)
+        if guard is not None: await asyncio.to_thread(guard.__exit__, None, None, None)
 
 
 class MappingCreate(BaseModel):
@@ -138,7 +282,7 @@ class CandidateRequest(BaseModel):
 def database():
     if not DATABASE_PATH.is_file():
         raise HTTPException(status_code=503, detail="Asset database is unavailable")
-    conn = sqlite3.connect(f"file:{DATABASE_PATH.resolve()}?mode=ro", uri=True)
+    conn = connect_sqlite(DATABASE_PATH, readonly=True)
     conn.row_factory = sqlite3.Row
     try:
         yield conn
@@ -199,32 +343,30 @@ def public_mapping(mapping):
     itemit = snapshots.get('itemit') if isinstance(snapshots, dict) else None
     public['ifc_verified_available'] = isinstance(ifc, dict)
     public['itemit_verified_available'] = isinstance(itemit, dict)
-    for field in ('ifc_name', 'ifc_type', 'ifc_description', 'ifc_object_type', 'ifc_tag'):
+    for field in ('ifc_name', 'ifc_type', 'ifc_description', 'ifc_object_type', 'ifc_tag', 'ifc_classification', 'ifc_type_name', 'ifc_storey', 'ifc_source_classification'):
         value = ifc.get(field) if isinstance(ifc, dict) else None
         public[field] = value if isinstance(value, str) else None
+    safe_ifc_properties = {'Manufacturer', 'Brand', 'Model number', 'Serial number', 'Reference', 'Fire rating', 'Load bearing', 'Is external', 'Material', 'Width', 'Height', 'Length', 'Depth'}
+    properties = ifc.get('ifc_display_properties') if isinstance(ifc, dict) else None
+    public['ifc_display_properties'] = {key: value for key, value in properties.items() if key in safe_ifc_properties and isinstance(value, (str, int, float, bool))} if isinstance(properties, dict) else None
     for field in ('name', 'serial', 'current_location', 'description', 'type'):
         value = itemit.get(field) if isinstance(itemit, dict) else None
         public['itemit_' + field] = value if isinstance(value, str) else None
     collections = itemit.get('collections') if isinstance(itemit, dict) else None
     public['itemit_collections'] = [value for value in collections if isinstance(value, str)] if isinstance(collections, list) else None
+    if isinstance(itemit, dict):
+        public['itemit_archived'] = itemit.get('archived') if isinstance(itemit.get('archived'), bool) else None
+        created = itemit.get('created') if isinstance(itemit.get('created'), dict) else {}
+        created_at = created.get('at') if isinstance(created.get('at'), dict) else {}
+        timestamp = itemit.get('createdAt') or created_at.get('timestamp')
+        public['itemit_created_at'] = timestamp if isinstance(timestamp, str) else None
+        creator = created.get('by') if isinstance(created.get('by'), dict) else {}
+        public['itemit_created_by_name'] = creator.get('name') if isinstance(creator.get('name'), str) else None
     return public
 
 
 def mapping_store():
     return MAPPING_STORE_FACTORY()
-
-
-def unmapped_change_store():
-    configured = os.getenv('FOBE_UNMAPPED_CHANGE_DB', '').strip()
-    path = Path(configured) if configured else PROJECT_ROOT / 'data' / 'unmapped_change_monitor.db'
-    if not path.is_absolute(): path = PROJECT_ROOT / path
-    return UNMAPPED_CHANGE_STORE_FACTORY(path, DATABASE_PATH)
-
-
-def active_mapping_membership(rows=None):
-    rows = mapping_store().list() if rows is None else rows
-    return ({(row['model_key'], row['ifc_global_id']) for row in rows},
-            {row['itemit_item_id'] for row in rows})
 
 
 def require_mapping_writes_enabled():
@@ -268,17 +410,8 @@ async def protect_legacy_mapping_writes(request, call_next):
 
 
 def load_verification_bundle():
-    url = os.getenv('FOBE_PUBLISHED_IFC_INDEX_URL', '').strip()
-    directory = os.getenv('FOBE_PUBLISHED_IFC_INDEX_DIR', '').strip()
-    if not url and not directory:
-        return None
-    try:
-        if directory:
-            path = Path(directory)
-            return local_index_bundle(path if path.is_absolute() else PROJECT_ROOT / path)
-        return published_index_bundle(url)
-    except IfcIndexError:
-        return {'models': {}, 'revision': None, 'retrieved_at': None}
+    try: return sqlite_ifc_bundle(IFC_INDEX_STORE.revision())
+    except IfcIndexError: return {'models': {}, 'revision': None, 'retrieved_at': None}
 
 
 def source_snapshots(model_key, ifc_global_id, itemit_item_id, bundle=None):
@@ -324,9 +457,28 @@ def last_successful_sync():
         return None
 
 
-def refresh_check(sync_ok, set_stage):
-    observed_at = datetime.now(timezone.utc).isoformat()
-    bundle = load_verification_bundle()
+def sqlite_ifc_bundle(revision):
+    """Materialize exactly one committed revision for comparison consumers."""
+    if not isinstance(revision, str) or not re.fullmatch(r'[a-f0-9]{64}', revision):
+        raise IfcIndexError('Invalid IFC revision')
+    try:
+        inventory = ifc_inventory_reader()
+        models = inventory.models(revision)
+        rows = {model['model_key']: [normalise_ifc_element(element) for element in inventory.index(model['model_key'], revision)['elements']] for model in models}
+        with inventory.connect() as conn:
+            run = conn.execute("SELECT completed_at FROM ifc_sync_runs WHERE revision=? AND status IN ('SUCCESS','UNCHANGED') ORDER BY completed_at DESC LIMIT 1", (revision,)).fetchone()
+        return {'models': rows, 'revision': revision, 'retrieved_at': datetime.now(timezone.utc).isoformat(), 'synchronized_at': run['completed_at'] if run else None}
+    except (IfcSyncError, sqlite3.Error, OSError, HTTPException) as error:
+        raise IfcIndexError('IFC revision unavailable') from error
+
+
+def refresh_check(sync_ok, set_stage, ifc_outcome=None):
+    if ifc_outcome is None:
+        bundle = load_verification_bundle()
+    elif ifc_outcome.get('status') in {'SUCCESS', 'UNCHANGED'}:
+        bundle = sqlite_ifc_bundle(ifc_outcome.get('revision'))
+    else:
+        bundle = {'models': {}, 'revision': None, 'retrieved_at': None}
     warnings = []
     if not bundle or not bundle.get('revision'):
         warnings.append('Published IFC index bundle is unavailable or not configured.')
@@ -343,30 +495,12 @@ def refresh_check(sync_ok, set_stage):
             latest['ifc'] = None
             available['ifc'] = False
         checked.append(store.check_verification(row['model_key'], row['ifc_global_id'], latest, available, row.get('verification_version', 0), bundle))
-    set_stage('CHECKING_UNMAPPED')
-    mapped_ifc, mapped_items = active_mapping_membership(mapping_rows)
-    informational_ifc = informational_itemit = 0
-    monitor = unmapped_change_store()
-    try:
-        if hasattr(store, 'list_history'):
-            monitor.reconcile_archives(store.list_history())
-        informational_ifc = monitor.process_ifc(bundle, mapped_ifc, observed_at=observed_at)
-        if sync_ok:
-            informational_itemit = monitor.process_itemit_events(mapped_items)
-        else:
-            warnings.append('itemit synchronization did not complete successfully; unmapped itemit changes were not processed.')
-        if hasattr(store, 'list_history'):
-            monitor.reconcile_archives(store.list_history())
-            mapped_ifc, mapped_items = active_mapping_membership(store.list())
-    except (OSError, sqlite3.Error, ValueError, TypeError) as error:
-        warnings.append(f'Unmapped change monitoring was unavailable: {error}')
     statuses = [row.get('verification_status', 'BASELINE_REQUIRED') for row in checked]
     if 'UNABLE_TO_VERIFY' in statuses:
         warnings.append('Some mapping sources could not be verified.')
-    return {'checked': len(checked), 'requiring_review': sum(row.get('verification_status', 'BASELINE_REQUIRED') not in {'VERIFIED', 'BASELINE_REQUIRED', 'UNABLE_TO_VERIFY'} for row in checked) + len(monitor.current(mapped_ifc, mapped_items)),
+    return {'checked': len(checked), 'requiring_review': sum(row.get('verification_status', 'BASELINE_REQUIRED') not in {'VERIFIED', 'BASELINE_REQUIRED', 'UNABLE_TO_VERIFY'} for row in checked),
             'modified': statuses.count('PENDING_VERIFICATION'), 'deleted': sum(value in {'IFC_DELETED', 'ITEMIT_DELETED', 'BOTH_DELETED'} for value in statuses),
             'baseline_required': statuses.count('BASELINE_REQUIRED'), 'unavailable': statuses.count('UNABLE_TO_VERIFY'),
-            'unmapped_ifc_modified': informational_ifc, 'unmapped_itemit_modified': informational_itemit,
             'ifc_revision': bundle.get('revision') if bundle else None,
             'ifc_retrieved_at': bundle.get('retrieved_at') if bundle else None, 'warnings': warnings}
 
@@ -384,7 +518,31 @@ def completed_sync_run(started_at):
         return None
 
 
-REFRESH_JOBS = RefreshJobs(PROJECT_ROOT, refresh_check, last_successful_sync, completed_run=completed_sync_run)
+def synchronize_ifc_for_refresh():
+    synchronizer = IfcSynchronizer()
+    # Do not invalidate a previously validated fragment association merely
+    # because a new IFC source attempt may fail.  A successful fragment sync
+    # invalidates and revalidates its own availability atomically.
+    return synchronizer.synchronize()
+
+
+def current_profile_sync_status():
+    """Associate enrichment success with the latest completed ItemIT run."""
+    with database() as conn:
+        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='itemit_profile_sync'").fetchone()
+        if not exists:
+            return None
+        profile = conn.execute("SELECT status, attempted_at FROM itemit_profile_sync WHERE id=1").fetchone()
+        run = conn.execute("SELECT started_at FROM sync_runs WHERE status='SUCCESS' AND process_completed_at IS NOT NULL ORDER BY process_completed_at DESC LIMIT 1").fetchone()
+        return {'status': profile['status'], 'attempted_at': profile['attempted_at'], 'last_sync_started_at': run['started_at'] if run else None} if profile else None
+
+
+REFRESH_JOBS = RefreshJobs(PROJECT_ROOT, refresh_check, last_successful_sync, completed_run=completed_sync_run,
+                           asset_db=DATABASE_PATH,
+                           ifc_sync=synchronize_ifc_for_refresh,
+                           fragment_sync=lambda revision: FragmentStore().synchronize(revision),
+                           active_ifc_revision=lambda: IfcInventory().active_revision(),
+                           profile_status=current_profile_sync_status)
 
 
 def require_refresh_access(token):
@@ -403,12 +561,19 @@ def refresh_capability(x_verification_token: str | None = Header(default=None)):
 
 
 @app.post('/sync/refresh', status_code=status.HTTP_202_ACCEPTED)
-def start_refresh(x_verification_token: str | None = Header(default=None)):
+def start_refresh(x_verification_token: str | None = Header(default=None), x_scheduled_due: str | None = Header(default=None)):
     require_refresh_access(x_verification_token)
-    if DATABASE_PATH.resolve() != (PROJECT_ROOT / 'data' / 'asset_sync.db').resolve():
-        raise HTTPException(status_code=409, detail='API database differs from the synchronizer database; manual refresh is unavailable')
     try:
-        return REFRESH_JOBS.start()
+        if x_scheduled_due:
+            from zoneinfo import ZoneInfo
+            try:
+                due = datetime.fromisoformat(x_scheduled_due)
+                local = due.astimezone(ZoneInfo('Asia/Kuala_Lumpur'))
+                if due.tzinfo is None or due > datetime.now(timezone.utc) or local.weekday() != 0 or (local.hour, local.minute, local.second, local.microsecond) != (4, 0, 0, 0):
+                    raise ValueError()
+            except (ValueError, TypeError, OverflowError):
+                raise HTTPException(status_code=400, detail='Invalid scheduled occurrence')
+        return REFRESH_JOBS.start(scheduled_due=x_scheduled_due)
     except RefreshBusy as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
@@ -449,6 +614,15 @@ def serialize_asset(row):
     asset["collection_memberships"] = json.loads(row["collection_memberships_json"] or "[]")
     # Kept for the existing BIM Studio collection filter.
     asset["collections"] = [membership["name"] for membership in asset["collection_memberships"]]
+    if "profile_sync_status" in row.keys() and row["profile_sync_status"] is not None:
+        asset["additional_properties_status"] = row["profile_sync_status"]
+    if "profile_json" in row.keys() and row["profile_json"] is not None:
+        try:
+            asset["additional_properties"] = public_profile(json.loads(row["profile_json"]))
+            asset["additional_properties_retrieved_at"] = row["profile_retrieved_at"]
+            asset["additional_properties_status"] = row["profile_sync_status"] or "UNKNOWN"
+        except (ValueError, TypeError):
+            pass
     return asset
 
 
@@ -475,9 +649,20 @@ ASSET_SELECT = """
 """
 
 
+def asset_select(conn):
+    # Existing databases remain readable until the next successful sync.
+    exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='itemit_profiles'").fetchone()
+    if not exists:
+        return ASSET_SELECT
+    status_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='itemit_profile_sync'").fetchone()
+    status = '(SELECT status FROM itemit_profile_sync WHERE id=1)' if status_table else 'NULL'
+    return ASSET_SELECT.replace('SELECT i.raw_json, i.is_active, l.location,',
+        f'SELECT p.profile_json, p.retrieved_at AS profile_retrieved_at, {status} AS profile_sync_status, i.raw_json, i.is_active, l.location,') + ' LEFT JOIN itemit_profiles p ON p.item_id=i.id'
+
+
 def inventory_assets(active_only=True, limit=None, offset=0):
     with database() as conn:
-        query, params = ASSET_SELECT, []
+        query, params = asset_select(conn), []
         if active_only:
             query += " WHERE i.is_active = 1"
         query += " ORDER BY i.name, i.id"
@@ -510,7 +695,11 @@ def health():
         except sqlite3.OperationalError:
             # Databases created before run logging are still readable.
             latest = None
-    return {"status": "ok", "last_successful_sync": latest["completed_at"] if latest else None}
+        profile_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='itemit_profile_sync'").fetchone()
+        profile = conn.execute("SELECT status, attempted_at, completed_at, last_success_at, profile_count FROM itemit_profile_sync WHERE id=1").fetchone() if profile_table else None
+    job = REFRESH_JOBS.get()
+    refresh_active = bool(job and job.get('status') in {'RUNNING', 'WAITING_FOR_SYNC', 'SYNCING_ITEMIT', 'SYNCING_IFC', 'RETRIEVING_IFC', 'CHECKING_MAPPINGS', 'CHECKING_UNMAPPED'})
+    return {"status": "ok", "last_successful_sync": latest["completed_at"] if latest else None, "itemit_profile_sync": dict(profile) if profile else None, "refresh_active": refresh_active}
 
 
 @app.get("/assets")
@@ -521,7 +710,7 @@ def list_assets(active_only: bool = True, limit: int = Query(100, ge=1, le=500),
 @app.get("/assets/{asset_id}")
 def get_asset(asset_id: str):
     with database() as conn:
-        row = conn.execute(ASSET_SELECT + " WHERE i.id = ?", (asset_id,)).fetchone()
+        row = conn.execute(asset_select(conn) + " WHERE i.id = ?", (asset_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Asset not found")
     return serialize_asset(row)
@@ -543,51 +732,33 @@ def export_mapped_assets_csv(report: Literal['complete', 'confirmed', 'changes']
         if report:
             # Reports contain review details; retain the existing review access gate.
             require_verification_access(None)
-            index_directory = Path(os.getenv('FOBE_PUBLISHED_IFC_INDEX_DIR') or str(IFC_INDEX_STORE.directory))
-            if not index_directory.is_absolute(): index_directory = PROJECT_ROOT / index_directory
-            bundle = local_index_bundle(index_directory)
+            bundle = sqlite_ifc_bundle(IFC_INDEX_STORE.revision())
             records = [row for group in bundle['models'].values() for row in group]
             store = mapping_store()
             mappings = store.list()
-            archives = store.list_history()
-            monitor = unmapped_change_store()
-            # Open the monitoring database read-only: its normal connector also performs migrations.
-            if not monitor.path.is_file():
-                raise HTTPException(status_code=503, detail='Change monitoring data is unavailable')
-            with sqlite3.connect(f'file:{monitor.path.resolve().as_posix()}?mode=ro', uri=True) as conn:
-                conn.row_factory = sqlite3.Row
-                current_columns = {row['name'] for row in conn.execute('PRAGMA table_info(informational_current)')}
-                current_changes = 'c.current_changes_json' if 'current_changes_json' in current_columns else 'NULL'
-                monitor_rows = conn.execute(f'''SELECT h.*, c.model_key AS current_model_key, c.source_name AS current_source_name, c.updated_at AS current_updated_at, {current_changes} AS current_changes_json FROM informational_current c JOIN informational_history h ON h.id=c.history_id''').fetchall()
-            cutoffs = {}
-            for archive in archives:
-                previous = archive.get('original_mapping') or {}
-                resolved = archive.get('resolved_at')
-                if not resolved or not previous.get('model_key') or not previous.get('ifc_global_id') or not previous.get('itemit_item_id'): continue
-                for identity in (('ifc', previous['model_key'], previous['ifc_global_id']), ('itemit', None, previous['itemit_item_id'])):
-                    cutoffs[identity] = max(cutoffs.get(identity, ''), str(resolved))
-            unmapped = []
-            for row in monitor_rows:
-                identity = row['source_identity']
-                if row['source_category'] == 'ifc': identity = json.loads(identity)[1]
-                identity_key = (row['source_category'], row['current_model_key'] if row['source_category'] == 'ifc' else None, identity)
-                if row['current_updated_at'] <= cutoffs.get(identity_key, ''): continue
-                from storage.change_properties import recorded_changes
-                fields = recorded_changes(row['source_category'], json.loads(row['current_changes_json'] or row['changed_fields_json']))
-                if not fields: continue
-                unmapped.append({'source_category': row['source_category'], 'source_identity': identity, 'model_key': row['current_model_key'], 'source_name': row['current_source_name'], 'changed_fields': fields, 'detected_at': row['detected_at']})
             assets = inventory_assets(active_only=False, limit=None)
-            reports = build_reports(mappings, records, assets, unmapped)
+            # Evaluate room compatibility from the synchronized inventory; a
+            # missing or unresolved location is never reported as confirmed.
+            locations = {asset.get('id'): asset.get('current_location') for asset in assets if asset.get('is_active')}
+            try:
+                rooms = current_rooms()
+                mappings = [{**row, 'room_issue': issue} if issue != 'same' else row
+                            for row in mappings
+                            for issue in [automatic_compatibility(row.get('model_key'), locations.get(row.get('itemit_item_id')), rooms)]]
+            except (RoomRegistryError, OSError, sqlite3.Error, HTTPException):
+                mappings = [{**row, 'room_issue': 'unknown'} for row in mappings]
+            reports = build_reports(mappings, records, assets)
             columns, rows = reports[report]
             prefix = {'complete': 'Complete_Asset_Register', 'confirmed': 'Confirmed_Mappings', 'changes': 'Asset_Change_Report'}[report]
             from datetime import timedelta
             day = datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d')
             if format == 'xlsx':
-                try: ifc_published = json.loads((index_directory / 'manifest.json').read_text(encoding='utf-8')).get('generatedAt')
-                except (OSError, ValueError): ifc_published = None
+                ifc_published = bundle.get('synchronized_at')
                 try: itemit_synced = health().get('last_successful_sync')
                 except (HTTPException, sqlite3.Error): itemit_synced = None
-                content = workbook_bytes(report, reports, ifc_sync=ifc_published, itemit_sync=itemit_synced, active_item_ids={asset['id'] for asset in assets if asset.get('is_active')})
+                content = workbook_bytes(report, reports, ifc_sync=ifc_published, itemit_sync=itemit_synced,
+                                         active_item_ids={asset['id'] for asset in assets if asset.get('is_active')},
+                                         ifc_records=records, assets=assets)
                 return Response(content, media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', headers={'Content-Disposition': f'attachment; filename="{prefix}_{day}.xlsx"'})
             return Response(csv_bytes(columns, rows), media_type='text/csv', headers={'Content-Disposition': f'attachment; filename="{prefix}_{day}.csv"'})
         if format != 'csv':
@@ -657,17 +828,8 @@ def retrieve_candidates(payload: CandidateRequest):
 def require_same_room(model_key, itemit):
     if not isinstance(itemit, dict):
         raise HTTPException(status_code=422, detail='The itemit source is unavailable; room cannot be confirmed.')
-    rooms = load_registry()
-    expected = next((room for room in rooms if room['modelKey'] == model_key), None)
-    if not expected:
-        raise HTTPException(status_code=422, detail='The IFC room is not registered.')
-    result = resolve_location(itemit.get('current_location'), rooms)
-    errors = {'missing': 'The itemit asset has no location.', 'unrecognized': 'The itemit location does not identify a registered room.', 'ambiguous': 'The itemit location has conflicting room information.'}
-    if result['status'] != 'resolved':
-        raise HTTPException(status_code=422, detail=errors[result['status']])
-    if result['modelKey'] != model_key:
-        actual = next(room for room in rooms if room['modelKey'] == result['modelKey'])
-        raise HTTPException(status_code=422, detail=f"This asset belongs to {actual['locationAliases'][0]} ({actual['roomCode']}). Only assets from {expected['locationAliases'][0]} ({expected['roomCode']}) can be mapped to this element.")
+    if automatic_compatibility(model_key, itemit.get('current_location'), current_rooms()) != 'same':
+        raise HTTPException(status_code=422, detail='The asset room cannot be confirmed for this IFC model.')
 
 
 @app.post("/mappings", status_code=status.HTTP_201_CREATED)
@@ -700,16 +862,6 @@ def create_mapping(payload: MappingCreate):
             "last_verified_at": datetime.now(timezone.utc).isoformat(),
             "verification_history": [],
         })
-        # A fresh lifecycle always starts from fresh verified snapshots; older
-        # informational records remain in local history but cannot reappear
-        # after this relationship is later unmapped.
-        try:
-            unmapped_change_store().suppress_current(model_key=model_key, ifc_global_id=ifc_global_id, itemit_item_id=payload.itemit_item_id)
-        except (sqlite3.Error, OSError):
-            # The Firestore transaction has already committed. Never report a
-            # failed confirmation for a relationship that actually exists.
-            import logging
-            logging.exception('Unable to suppress prior informational changes')
         return created
     except (MappingAlreadyExists, MappingAssetAssigned, MappingConfirmed, MappingStoreUnavailable) as error:
         mapping_error(error)
@@ -760,52 +912,35 @@ def pending_mapping_verification(x_verification_token: str | None = Header(defau
                 locations = {item['id']: item['location'] for item in conn.execute('SELECT i.id, l.location FROM items i LEFT JOIN item_locations l ON l.item_id=i.id WHERE i.is_active=1')}
         except (sqlite3.Error, OSError, HTTPException):
             locations = None
+        try:
+            auto_rooms = current_rooms() if locations is not None else None
+        except (RoomRegistryError, HTTPException):
+            # Existing reviews remain readable even if room data cannot be
+            # resolved. Write and verification paths still fail closed.
+            auto_rooms = None
         result = []
         for row in rows:
             enriched = {**row, 'mapping_lifecycle_id': mapping_lifecycle_id(row)}
+            snapshots = row.get('verified_snapshots') or {}
+            if row.get('verification_status') == 'VERIFIED' and any(not isinstance(snapshots.get(source), dict) for source in ('ifc', 'itemit')):
+                enriched['verification_status'] = 'BASELINE_REQUIRED'
             from storage.change_properties import meaningful_mapped_changes
             enriched['detected_changes'] = meaningful_mapped_changes(row.get('detected_changes'))
-            if locations is None:
+            if locations is None or auto_rooms is None:
                 enriched['room_issue'] = 'unknown'
             elif row.get('itemit_item_id') in locations:
                 location = locations[row['itemit_item_id']]
-                room_state = room_compatibility(row.get('model_key'), location)
+                room_state = automatic_compatibility(row.get('model_key'), location, auto_rooms)
                 if room_state != 'same':
                     enriched.update(room_issue=room_state, room_current_location=location)
             else:
                 enriched['room_issue'] = 'unknown'
-            status_value = row.get('verification_status', 'BASELINE_REQUIRED')
-            if (status_value not in ('VERIFIED', 'PENDING_VERIFICATION') or enriched['detected_changes'] or row.get('restored_sources') or row.get('unavailable_sources') or enriched.get('room_issue')):
+            from mapping_categories import requires_review
+            if requires_review(enriched):
                 result.append(enriched)
         return result
     except MappingStoreUnavailable as error:
         mapping_error(error)
-
-
-@app.get('/changes/unmapped')
-def current_unmapped_changes(x_verification_token: str | None = Header(default=None)):
-    """Read-only current informational feed; no source refresh occurs here."""
-    require_verification_access(x_verification_token)
-    try:
-        store = mapping_store()
-        monitor = unmapped_change_store()
-        monitor.reconcile_archives(store.list_history())
-        mapped_ifc, mapped_items = active_mapping_membership(store.list())
-        return monitor.current(mapped_ifc, mapped_items)
-    except MappingStoreUnavailable as error:
-        mapping_error(error)
-    except (sqlite3.Error, OSError) as error:
-        raise HTTPException(status_code=503, detail='Unmapped change monitor is unavailable') from error
-
-
-@app.get('/changes/unmapped/history')
-def unmapped_change_history(limit: int = Query(500, ge=1, le=1000), x_verification_token: str | None = Header(default=None)):
-    """Read-only local monitoring history.  It exposes no mapping history."""
-    require_verification_access(x_verification_token)
-    try:
-        return unmapped_change_store().history(limit=limit)
-    except (sqlite3.Error, OSError) as error:
-        raise HTTPException(status_code=503, detail='Unmapped change monitor is unavailable') from error
 
 
 @app.get('/mappings/verification-capability')

@@ -3,7 +3,10 @@ export class FobeApiError extends Error {
 }
 
 const viteEnv = import.meta.env || {};
+let currentIfcRevision = null;
+export function setIfcInventoryRevision(revision) { currentIfcRevision = revision; }
 export const MAPPING_INVALIDATION_KEY = 'fobe.mapping-invalidation';
+export const IFC_REFRESH_KEY = 'fobe.ifc-refresh';
 export const RUNTIME_CONFIG_TTL_MS = 30_000;
 
 export function runtimeConfigUrl(basePath = '/') {
@@ -58,7 +61,8 @@ export function createApiClient({ resolver, isDevelopment = false, fallbackBaseU
   async function request(path, { method = 'GET', body } = {}) {
     let baseUrl = await configResolver.resolve();
     let response;
-    const options = { method, cache: 'no-store', headers: { Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) };
+    const revisionProtected = method === 'POST' && ['/mappings', '/mappings/verify', '/mappings/establish-baseline', '/mappings/remap', '/mappings/unlink'].includes(path);
+    const options = { method, cache: 'no-store', headers: { Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}), ...(revisionProtected && currentIfcRevision ? { 'X-IFC-Revision': currentIfcRevision } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) };
     try { response = await fetchImpl(`${baseUrl}${path}`, options); }
     catch (cause) {
       if (!isDevelopment && method === 'GET') {
@@ -78,6 +82,22 @@ export function createApiClient({ resolver, isDevelopment = false, fallbackBaseU
     request,
     getAssets: () => request('/assets?active_only=true&limit=500'),
     getRooms: () => request('/rooms'),
+    getIfcActiveRevision: () => request('/ifc/revisions/active'),
+    getIfcRevisionModel: (revision, modelKey) => request(`/ifc/revisions/${encodeURIComponent(revision)}/models/${encodeURIComponent(modelKey)}`),
+    getIfcSyncStatus: () => request('/ifc/sync-status'),
+    getFragmentMetadata: (revision, modelKey) => request(`/ifc/revisions/${encodeURIComponent(revision)}/models/${encodeURIComponent(modelKey)}/fragment/metadata`),
+    getFragmentBinary: async (revision, modelKey, version) => {
+      const path = `/ifc/revisions/${encodeURIComponent(revision)}/models/${encodeURIComponent(modelKey)}/fragment?${new URLSearchParams({ version })}`;
+      let base = await configResolver.resolve(), response;
+      try { response = await fetchImpl(`${base}${path}`, { headers: { Accept: 'application/octet-stream' } }); }
+      catch (cause) {
+        if (isDevelopment) throw new FobeApiError('Unable to retrieve the model fragment.', { cause });
+        try { base = await configResolver.resolve({ forceRefresh: true }); response = await fetchImpl(`${base}${path}`, { headers: { Accept: 'application/octet-stream' } }); }
+        catch (retryCause) { throw new FobeApiError('Unable to retrieve the model fragment.', { cause: retryCause }); }
+      }
+      if (!response.ok) throw new FobeApiError(`Model fragment unavailable (${response.status}).`, { status: response.status });
+      return new Uint8Array(await response.arrayBuffer());
+    },
     getCollections: () => request('/collections?active_only=true&limit=500'),
     getAsset: id => request(`/assets/${encodeURIComponent(id)}`),
     getMappings: () => request('/mappings'),
@@ -98,7 +118,6 @@ export function createApiClient({ resolver, isDevelopment = false, fallbackBaseU
       }
     },
     getPendingVerification: () => request('/mappings/pending-verification'),
-    getUnmappedChanges: () => request('/changes/unmapped'),
     getMappingManagement: ({ modelKey, globalId }) => request(`/mappings/management?${new URLSearchParams({ model_key: modelKey, ifc_global_id: globalId })}`),
     establishBaseline: mapping => request('/mappings/establish-baseline', { method: 'POST', body: mapping }),
     verifyMapping: mapping => request('/mappings/verify', { method: 'POST', body: mapping }),
@@ -136,6 +155,11 @@ const publicResolver = createRuntimeConfigResolver({ isDevelopment, basePath: vi
 const client = createApiClient({ isDevelopment, resolver: publicResolver });
 export const getAssets = client.getAssets;
 export const getRooms = client.getRooms;
+export const getIfcActiveRevision = client.getIfcActiveRevision;
+export const getIfcRevisionModel = client.getIfcRevisionModel;
+export const getIfcSyncStatus = client.getIfcSyncStatus;
+export const getFragmentMetadata = client.getFragmentMetadata;
+export const getFragmentBinary = client.getFragmentBinary;
 export const getCollections = client.getCollections;
 export const getAsset = client.getAsset;
 export const getMappings = client.getMappings;
@@ -145,7 +169,6 @@ export const startRefresh = client.startRefresh;
 export const getRefreshStatus = client.getRefreshStatus;
 export const verificationCapability = client.verificationCapability;
 export const getPendingVerification = client.getPendingVerification;
-export const getUnmappedChanges = client.getUnmappedChanges;
 export const getMappingManagement = client.getMappingManagement;
 export const establishBaseline = client.establishBaseline;
 export const verifyMapping = client.verifyMapping;

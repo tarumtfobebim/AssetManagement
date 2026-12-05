@@ -27,6 +27,18 @@ HOST = os.getenv("FOBE_API_HOST", "127.0.0.1")
 PORT = int(os.getenv("FOBE_API_PORT", "8001"))
 
 
+def bypass_proxy_for_google_apis() -> None:
+    """Keep inherited proxy settings while using the verified direct Google path."""
+    existing = os.getenv("NO_PROXY") or os.getenv("no_proxy") or ""
+    hosts = [part.strip() for part in existing.split(",") if part.strip()]
+    for host in ("oauth2.googleapis.com", "firestore.googleapis.com"):
+        if host not in hosts:
+            hosts.append(host)
+    value = ",".join(hosts)
+    os.environ["NO_PROXY"] = value
+    os.environ["no_proxy"] = value
+
+
 def configure_logging() -> None:
     LOG_DIR.mkdir(exist_ok=True)
     logging.basicConfig(
@@ -48,6 +60,7 @@ def port_is_in_use(host: str, port: int) -> bool:
 
 def main() -> int:
     configure_logging()
+    bypass_proxy_for_google_apis()
     os.chdir(PROJECT_DIR)
     # Executing ``scripts/start_api.py`` sets sys.path[0] to ``scripts``;
     # explicitly add the repository root so Uvicorn can import ``main:app``.

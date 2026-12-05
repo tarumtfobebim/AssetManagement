@@ -3,6 +3,16 @@ from fastapi.testclient import TestClient
 import pytest
 import main as api
 
+@pytest.fixture
+def revision_client(tmp_path, monkeypatch):
+    from sqlite_ifc_provider import SqliteIfcProvider
+    from ifc_sync import IfcInventory
+    provider = SqliteIfcProvider(IfcInventory(tmp_path / 'ifc.db'))
+    revision = 'a' * 64
+    monkeypatch.setattr(provider, 'active_revision', lambda: revision)
+    monkeypatch.setattr(api, 'IFC_INDEX_STORE', provider)
+    return TestClient(api.app, headers={'X-IFC-Revision': revision})
+
 
 def make_database(tmp_path, monkeypatch, *, item=True, active=False, event=None, success=True):
     path = tmp_path / 'inventory.db'
@@ -34,16 +44,18 @@ def test_itemit_missing_or_inactive_needs_complete_evidence(tmp_path, monkeypatc
     if expected and not active: assert latest['itemit'] is None
 
 
-def test_legacy_mapping_writes_require_service_gate(monkeypatch):
+def test_legacy_mapping_writes_require_service_gate(monkeypatch, revision_client):
     monkeypatch.setenv('FOBE_ENABLE_MAPPING_WRITES', 'true')
     monkeypatch.setenv('FOBE_VERIFICATION_TOKEN', 'isolated-test-secret')
-    client = TestClient(api.app)
+    client = revision_client
     assert client.delete('/mappings/a/b').status_code == 403
     # Enabled writes need no token; the empty request is rejected by validation.
     assert client.post('/mappings', json={}).status_code == 422
 
 
-def test_verification_rejects_changed_sources_before_commit(monkeypatch):
+def test_verification_rejects_changed_sources_before_commit(monkeypatch, revision_client):
+    from room_resolution import automatic_room_candidates
+    monkeypatch.setattr(api, 'current_rooms', lambda: automatic_room_candidates(['black', 'white'], ['Black Box, D108C', 'White Box, D108G']))
     monkeypatch.setenv('FOBE_ENABLE_MAPPING_WRITES', 'true')
     monkeypatch.setenv('FOBE_VERIFICATION_TOKEN', 'isolated-test-secret')
     seen = []
@@ -55,5 +67,5 @@ def test_verification_rejects_changed_sources_before_commit(monkeypatch):
     monkeypatch.setattr(api, 'mapping_store', lambda: Store())
     monkeypatch.setattr(api, 'load_verification_bundle', lambda: None)
     monkeypatch.setattr(api, 'source_snapshots', lambda *args: ({'ifc': {'name': 'changed'}, 'itemit': {'name': 'asset', 'current_location': 'Black Box, D108C'}}, {'ifc': True, 'itemit': True}))
-    response = TestClient(api.app).post('/mappings/verify', headers={'X-Verification-Token': 'isolated-test-secret'}, json={'model_key': 'black', 'ifc_global_id': 'g', 'source_revision': 'a' * 64})
+    response = revision_client.post('/mappings/verify', headers={'X-Verification-Token': 'isolated-test-secret'}, json={'model_key': 'black', 'ifc_global_id': 'g', 'source_revision': 'a' * 64})
     assert response.status_code == 409 and seen[0][0] != seen[0][1]

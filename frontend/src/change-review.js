@@ -46,3 +46,21 @@ export function createVerificationAction({ verify, confirm, reload }) {
     } finally { submitting = false; }
   };
 }
+
+// Describe simultaneous conditions without changing backend status or verification rules.
+export function reviewPresentation(row, roomState) {
+  const state = row.verification_status || 'BASELINE_REQUIRED';
+  const changes = row.detected_changes || [];
+  const restored = [...new Set([...(row.restored_sources || []), ...changes.filter(c => c.type === 'RESTORED').map(c => c.source)].filter(s => s === 'ifc' || s === 'itemit'))];
+  const modified = changes.filter(c => c.type === 'MODIFIED');
+  const deleted = ['IFC_DELETED', 'ITEMIT_DELETED', 'BOTH_DELETED'].includes(state);
+  const titles = [];
+  if (state === 'IFC_DELETED' || state === 'BOTH_DELETED') titles.push('IFC element deleted');
+  if (state === 'ITEMIT_DELETED' || state === 'BOTH_DELETED') titles.push('ItemIT asset deleted');
+  for (const source of restored) titles.push(source === 'ifc' ? 'IFC element restored' : 'ItemIT asset restored');
+  if (modified.length) titles.push('Properties modified');
+  if (state === 'UNABLE_TO_VERIFY' || row.unavailable_sources?.length) titles.push('Source unavailable');
+  if (roomState === 'mismatch') titles.push('Location mismatch');
+  if (!titles.length) titles.push(state === 'BASELINE_REQUIRED' ? 'Initial review required' : 'Review required');
+  return { titles, restored, modified, deleted, action: deleted || roomState === 'mismatch' ? 'Resolve mapping' : restored.length && !modified.length ? 'Confirm restoration' : state === 'BASELINE_REQUIRED' ? 'Verify baseline' : 'Verify changes' };
+}

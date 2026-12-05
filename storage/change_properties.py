@@ -1,13 +1,24 @@
 """Meaningful source-property normalization shared by mapping and monitoring."""
 from __future__ import annotations
 
-IFC_PROPERTIES = ('ifc_name', 'ifc_type', 'ifc_description', 'ifc_object_type', 'ifc_tag', 'ifc_classification')
+IFC_PROPERTIES = ('ifc_name', 'ifc_type', 'ifc_description', 'ifc_object_type', 'ifc_tag')
 ITEMIT_PROPERTIES = ('name', 'serial', 'description', 'type', 'current_location', 'collections', 'archived')
+OPTIONAL_TEXT = {'ifc_description', 'ifc_object_type', 'description'}
+
+def equivalent(field, left, right):
+    if field in OPTIONAL_TEXT:
+        def absent(value):
+            return value is None or (isinstance(value, str) and not value.strip())
+        if absent(left) and absent(right): return True
+    # Python otherwise considers booleans equal to the numbers 0 and 1.
+    if isinstance(left, bool) != isinstance(right, bool): return False
+    return left == right
 
 def collections_value(snapshot):
     """Compare IDs and names, excluding ordering and internal provenance."""
     memberships = snapshot.get('collection_memberships')
     if isinstance(memberships, list):
+        if any(not isinstance(x, dict) or not (x.get('id') or x.get('name')) for x in memberships): return None
         entries = {(str(x.get('id') or ''), str(x.get('name') or '')) for x in memberships if isinstance(x, dict) and (x.get('id') or x.get('name'))}
         return [list(entry) for entry in sorted(entries)]
     names = snapshot.get('collections')
@@ -35,7 +46,7 @@ def differences(source, previous, latest):
             after['collections'] = [['', name] for name in sorted({entry[1] for entry in b})]
     # An absent historical field is not evidence of a previous null value.
     return {key: {'previous': before[key], 'latest': after[key]}
-            for key in before.keys() & after.keys() if before[key] != after[key]}
+            for key in before.keys() & after.keys() if not equivalent(key, before[key], after[key])}
 
 def display_value(field, value):
     if field == 'collections' and isinstance(value, list):
@@ -71,6 +82,6 @@ def meaningful_mapped_changes(changes):
         if source == 'itemit' and field == 'collections' and has_memberships: continue
         normalized = recorded_changes(source, {field: {'previous': change.get('previous'), 'latest': change.get('latest')}})
         for key, values in normalized.items():
-            if values['previous'] != values['latest']:
+            if not equivalent(key, values['previous'], values['latest']):
                 result.append({**change, 'field': key, **values})
     return result

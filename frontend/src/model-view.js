@@ -1,42 +1,40 @@
+import { attachCopyField } from './copy-field.js';
+import { renderIfcProperties } from './ifc-properties.js';
 import './model-view.css';
 import './shared-components.css';
 import * as THREE from 'three';
 import { createIfcViewer } from './viewer.js';
 import { setupModelPicker } from './model-picker.js';
-import { downloadMappedAssetsCsv, getAssets, getCollections, getMappings, MAPPING_INVALIDATION_KEY } from './api.js';
-import { isExcludedIfcEntity, isNonGeometricIfcDefinition, loadIfcIndexes } from './ifc-index.js';
-import { mappingsForSelection, healthSelectionIdentity } from './mapping-selection.js';
+import { downloadMappedAssetsCsv, getAssets, getCollections, getMappings, MAPPING_INVALIDATION_KEY, IFC_REFRESH_KEY } from './api.js';
+import { isNonGeometricIfcDefinition, loadIfcIndexes } from './ifc-index.js';
+import { mappingsForSelection } from './mapping-selection.js';
 import { assetHasKnownCollection, assetMatchesCollectionNode, createCollectionHierarchy } from './collection-hierarchy.js';
 import { fullIfcDisplayName, mappingDisplayName, verifiedIfcElement, verifiedItemitAsset } from './mapping-presentation.js';
 import { makeSearchableSelect } from './searchable-select.js';
+import { catalogFromIndexes } from './model-catalog.js';
+import { fragmentAssociation, fragmentBytes, currentFragmentRequest } from './fragment-provider.js';
+import { createViewerRefresh } from './viewer-refresh.js';
 
 const $ = id => document.getElementById(id);
-const catalog = [
-  { key: 'building', name: 'Building Overview', frag: 'building.frag' },
-  { key: 'foyer', name: 'Foyer', frag: 'foyer.frag' },
-  { key: 'black', name: 'Black Room', frag: 'black-room.frag' },
-  { key: 'white', name: 'White Room', frag: 'white-room.frag' },
-  { key: 'research', name: 'Research Room', frag: 'research-room.frag' }
-];
+let catalog = [];
 const PAGE_SIZE = 20;
 let modelSwitchVersion = 0;
 let mappingTask = null, mappingDirty = false, inventoryTask = null, collectionsTask = null;
 const modelPicker = makeSearchableSelect($('model-select'), { placeholder: 'Choose a model', searchable: false });
-const state = { viewer: null, activeKey: null, models: new Map(), loads: new Map(), ids: new Map(), ifcElements: new Map(), assets: [], collections: [], hierarchy: null, mappings: [], mappingsAvailable: false, assetsLoaded: false, collectionsLoaded: false, assetsLoading: true, assetsError: null, collectionsLoading: true, mappingLoading: true, collectionError: null, mappingError: null, mappingNodeId: null, expandedCollectionIds: new Set(), assetNodeId: null, expandedAssetCollectionIds: new Set(), mappingPage: 0, assetPage: 0, picker: null, selectedIfc: null, selectionVersion: 0, suppressViewerSelection: false };
+const state = { viewer: null, activeKey: null, ifcRevision: null, models: new Map(), modelVersions: new Map(), loads: new Map(), ids: new Map(), ifcElements: new Map(), assets: [], collections: [], hierarchy: null, mappings: [], mappingsAvailable: false, assetsLoaded: false, collectionsLoaded: false, assetsLoading: true, assetsError: null, collectionsLoading: true, mappingLoading: true, collectionError: null, mappingError: null, mappingNodeId: null, expandedCollectionIds: new Set(), assetNodeId: null, expandedAssetCollectionIds: new Set(), mappingPage: 0, assetPage: 0, picker: null, selectedIfc: null, selectionVersion: 0, suppressViewerSelection: false };
 const itemName = asset => asset?.name || 'Unnamed itemit asset';
 const elementName = element => element?.name || element?.globalId || 'Unnamed IFC element';
 const modelName = key => catalog.find(entry => entry.key === key)?.name || key || 'Unknown model';
 const assetIdentifier = asset => asset?.serial || asset?.id || 'Not recorded';
 const assetIdentifierLabel = asset => asset?.serial ? 'Serial' : 'itemit ID';
-const status = value => { $('model-status').textContent = value; };
+const status = value => { const message = $('model-status'); message.textContent = value || ''; message.hidden = !value; };
 function initializeAssetInventoryPanel() {
-  const pane = $('assets-pane'); pane.querySelector('h2').textContent = 'IFC elements'; pane.querySelector('.pane-help').textContent = 'Select an element in the model to see its mapping status.';
+  const pane = $('assets-pane'); pane.querySelector('h2').textContent = 'IFC elements'; pane.querySelector('.pane-help').textContent = 'Select an element in the model to view its IFC properties.';
   $('tab-assets').textContent = 'IFC elements';
   pane.querySelector('.panel-kicker').textContent = 'Model';
   for (const element of [ $('asset-count'), $('asset-search'), pane.querySelector('.asset-collection-filter'), $('unmapped-assets'), $('asset-previous').parentElement ]) element.hidden = true;
   if (!$('asset-mapping-warning')) { const warning = document.createElement('p'); warning.id = 'asset-mapping-warning'; warning.className = 'asset-mapping-warning'; warning.setAttribute('role', 'status'); warning.hidden = true; $('asset-selection').after(warning); }
 }
-async function bytes(path) { const response = await fetch(path); if (!response.ok) throw new Error(`${path}: HTTP ${response.status}`); return new Uint8Array(await response.arrayBuffer()); }
 async function buildLookup(model, key) {
   const localIds = Array.from(await model.getItemsIdsWithGeometry());
   const guids = await model.getGuidsByLocalIds(localIds);
@@ -44,12 +42,35 @@ async function buildLookup(model, key) {
   guids.forEach((globalId, index) => { if (globalId && !lookup.has(globalId)) lookup.set(globalId, localIds[index]); });
   state.ids.set(key, lookup);
 }
-async function ensureModel(entry) {
-  if (state.models.has(entry.key)) return state.models.get(entry.key);
-  if (state.loads.has(entry.key)) return state.loads.get(entry.key);
+async function ensureModel(entry, ticket) {
+  while (state.loads.has(entry.key)) { try { await state.loads.get(entry.key); } catch { /* A newer request may retry. */ } if (ticket !== modelSwitchVersion) return null; }
   const task = (async () => {
-    const model = await state.viewer.fragments.core.load(await bytes(`${import.meta.env.BASE_URL}fragments/${entry.frag}`), { modelId: entry.key });
-    state.models.set(entry.key, model); await buildLookup(model, entry.key); return model;
+    let data, association;
+    {
+      const revision = state.ifcRevision;
+      association = await fragmentAssociation(revision, entry);
+      if (!currentFragmentRequest(ticket, modelSwitchVersion, revision, state.ifcRevision)) return null;
+      if (state.models.has(entry.key) && state.modelVersions.get(entry.key) === association.version) return state.models.get(entry.key);
+      data = await fragmentBytes(revision, entry, association);
+      const confirmedAssociation = await fragmentAssociation(revision, entry);
+      if (confirmedAssociation.version !== association.version) throw new Error('Fragment changed while loading. Refresh to retry.');
+      if (!currentFragmentRequest(ticket, modelSwitchVersion, revision, state.ifcRevision)) return null;
+    }
+    if (ticket !== modelSwitchVersion) return null;
+    const old = state.models.get(entry.key);
+    const selection = state.selectedIfc?.modelKey === entry.key ? state.selectedIfc.ifcGlobalId : null;
+    if (old) { state.picker?.forget(); old.object.removeFromParent(); await state.viewer.fragments.core.disposeModel(entry.key); state.models.delete(entry.key); state.ids.delete(entry.key); state.modelVersions.delete(entry.key); }
+    if (ticket !== modelSwitchVersion) return null;
+    const model = await state.viewer.fragments.core.load(data, { modelId: entry.key });
+    if (ticket !== modelSwitchVersion) { model.object.removeFromParent(); await state.viewer.fragments.core.disposeModel(entry.key); return null; }
+    model.object.visible = false;
+    state.models.set(entry.key, model); if (association) state.modelVersions.set(entry.key, association.version);
+    try { await buildLookup(model, entry.key); }
+    catch (error) { model.object.removeFromParent(); await state.viewer.fragments.core.disposeModel(entry.key); state.models.delete(entry.key); state.modelVersions.delete(entry.key); state.ids.delete(entry.key); throw error; }
+    if (ticket !== modelSwitchVersion) return null;
+    if (selection && state.ids.get(entry.key)?.has(selection)) await state.picker?.select(model, state.ids.get(entry.key).get(selection));
+    else if (selection) clearIfcContext();
+    return model;
   })();
   state.loads.set(entry.key, task); try { return await task; } finally { state.loads.delete(entry.key); }
 }
@@ -62,14 +83,15 @@ async function frameModel(model) {
 async function switchModel(key) {
   const version = ++modelSwitchVersion;
   const entry = catalog.find(model => model.key === key); if (!entry) return;
-  $('viewer-overlay').hidden = false; $('viewer-overlay').textContent = `Loading ${entry.name}…`; status(`Loading ${entry.name}…`);
+  $('viewer-overlay').hidden = false; $('viewer-overlay').textContent = `Loading ${entry.name}…`; status(null);
   try {
-    const model = await ensureModel(entry); if (version !== modelSwitchVersion) return null; state.activeKey = key;
+    const wasActive = state.activeKey === key;
+    const model = await ensureModel(entry, version); if (!model || version !== modelSwitchVersion) return null; state.activeKey = key;
     for (const [modelKey, candidate] of state.models) candidate.object.visible = modelKey === key;
     await state.viewer.fragments.core.update(true);
     if (version !== modelSwitchVersion) return null;
-    await frameModel(model); if (version !== modelSwitchVersion) return null; $('active-model').textContent = entry.name; $('viewer-overlay').hidden = true; status(`${entry.name} ready`); return model;
-  } catch (error) { if (version === modelSwitchVersion) { $('viewer-overlay').textContent = `Unable to load ${entry.name}: ${error.message}`; status('3D model unavailable'); } return null; }
+    if (!wasActive) await frameModel(model); if (version !== modelSwitchVersion) return null; $('active-model').textContent = entry.name; $('viewer-overlay').hidden = true; status(null); return model;
+  } catch (error) { if (version === modelSwitchVersion) { { for (const model of state.models.values()) model.object.visible = false; state.activeKey = null; clearIfcContext(); } $('viewer-overlay').textContent = `Unable to load ${entry.name}: ${error.message}`; status(`3D Viewer failed: ${error.message}`); } return null; }
 }
 function mappingForAsset(asset) { return state.mappings.find(mapping => mapping.itemit_item_id === asset.id); }
 function selectedIndexedElement() {
@@ -79,65 +101,35 @@ function selectedIndexedElement() {
 function renderAssetSelection() {
   const container = $('asset-selection'); const selection = state.selectedIfc;
   if (!selection) { container.hidden = true; container.replaceChildren(); container.removeAttribute('role'); container.removeAttribute('tabindex'); container.removeAttribute('title'); container.onclick = null; container.onkeydown = null; return; }
-  const indexed = selectedIndexedElement(); const matches = state.mappingsAvailable ? mappingsForSelection(state.mappings, selection.modelKey, selection.ifcGlobalId) : [];
-  const element = matches.length === 1 ? verifiedIfcElement(matches[0], indexed) : indexed;
+  const element = selectedIndexedElement();
   const ifcName = elementName(element || { globalId: selection.ifcGlobalId });
   const ifcType = element?.ifcType || 'IFC type unavailable';
-  const resolvedIdentity = healthSelectionIdentity(selection.modelKey, selection.ifcGlobalId, state.ifcElements);
   const ifcDetails = `<span class="selection-ifc"><span class="card-label">Selected IFC element</span><strong>${escapeHtml(ifcName)}</strong><span class="ifc-type">${escapeHtml(ifcType)}</span><span class="ifc-metadata"><span><b>Active model</b>${escapeHtml(modelName(selection.modelKey))}</span><span><b>GlobalId</b><code>${escapeHtml(selection.ifcGlobalId)}</code></span></span></span>`;
   container.hidden = false;
-  if (matches.length) {
-    container.className = 'asset-selection';
-    const models = [...new Set(matches.map(mapping => modelName(mapping.model_key)))].join(', ');
-    const resolvedMatches = resolvedIdentity ? mappingsForSelection(state.mappings, resolvedIdentity.modelKey, resolvedIdentity.globalId) : [];
-    container.innerHTML = `${ifcDetails}<p class="inspector-field"><b>Mapping status</b><strong class="mapping-confirmed-badge">Confirmed</strong></p><p class="inspector-field"><b>Mapped room</b><span>${escapeHtml(models)}</span></p>`;
-    if (resolvedMatches.length === 1) {
-      const mapping = resolvedMatches[0];
-      const title = document.createElement('p'); title.className = 'inspector-field'; const label = document.createElement('b'); label.textContent = 'Saved display name'; const name = document.createElement('span'); name.textContent = mapping.display_name || mappingDisplayName(mapping, null, element); title.append(label, name); container.append(title);
-      const asset = verifiedItemitAsset(mapping);
-      for (const [field, value] of [['itemit asset', asset?.name], ['Serial', asset?.serial], ['Location', asset?.current_location]]) {
-        const row = document.createElement('p'); row.className = 'inspector-field';
-        const heading = document.createElement('b'); heading.textContent = field;
-        const content = document.createElement('span'); content.textContent = value || 'Not available';
-        row.append(heading, content); container.append(row);
-      }
-      const button = document.createElement('button'); button.type = 'button'; button.className = 'mapping-inspector-action'; button.textContent = 'View mapping';
-      button.addEventListener('click', () => navigateToIfcMapping({ modelKey: mapping.model_key, ifcGlobalId: mapping.ifc_global_id })); container.append(button);
-    }
-    container.removeAttribute('role'); container.removeAttribute('tabindex'); container.removeAttribute('title'); container.onclick = null; container.onkeydown = null;
-    addGlobalIdCopy(container, selection.ifcGlobalId);
-    return;
-  }
-  const excluded = isExcludedIfcEntity(element?.ifcType);
-  container.className = `asset-selection${excluded ? ' selection-ineligible' : ''}`;
-  const explanation = excluded
-    ? 'Mapping status: Not eligible for a new mapping.'
-    : selection.modelKey === 'building' && !healthSelectionIdentity(selection.modelKey, selection.ifcGlobalId, state.ifcElements)
-      ? 'Mapping status is unavailable for this overview element because its room-model identity is not unique.'
-    : state.mappingError
-      ? 'Mapping status is currently unavailable.'
-    : state.mappingLoading
-      ? 'Checking confirmed mapping status…'
-      : state.mappingsAvailable
-        ? '<span class="inspector-field"><b>Mapping status</b><span class="mapping-neutral-badge">Not mapped</span></span>'
-        : 'Mapping status is currently unavailable.';
-  container.innerHTML = `${ifcDetails}<p>${explanation}</p>`;
+  container.className = 'asset-selection';
+  container.innerHTML = ifcDetails;
+  appendIfcMonitoredDetails(container, element);
+  const additional = renderIfcProperties(element, 'IFC information', null, 'Additional IFC properties');
+  if (additional) container.append(additional);
   addGlobalIdCopy(container, selection.ifcGlobalId);
   container.removeAttribute('role'); container.removeAttribute('tabindex'); container.removeAttribute('title'); container.onclick = null; container.onkeydown = null;
-  if (!excluded && state.mappingsAvailable && !state.mappingLoading && !state.mappingError && resolvedIdentity) {
-    const button = document.createElement('button'); button.type = 'button'; button.className = 'mapping-inspector-action'; button.textContent = 'Map this element';
-    button.addEventListener('click', () => navigateToIfcMapping({ modelKey: resolvedIdentity.modelKey, ifcGlobalId: resolvedIdentity.globalId })); container.append(button);
-  }
+  return;
+}
+function appendIfcMonitoredDetails(container, element) {
+  const heading = document.createElement('h4'); heading.className = 'inspector-details-heading'; heading.textContent = 'IFC details'; container.append(heading);
+  const grid = document.createElement('div'); grid.className = 'inspector-property-grid';
+  for (const [label, value] of [['Description', element?.description], ['Object type', element?.objectType], ['Tag', element?.tag]]) { const row = document.createElement('p'); row.className = `inspector-field${label === 'Description' ? ' property-wide' : ''}`; const term = document.createElement('b'); term.textContent = label; const text = document.createElement('span'); text.textContent = value ?? 'Not provided'; row.append(term, text); grid.append(row); } container.append(grid);
 }
 function addGlobalIdCopy(container, globalId) {
   const button = document.createElement('button'); button.type = 'button'; button.className = 'mapping-copy-id'; button.textContent = '⧉'; button.setAttribute('aria-label', 'Copy IFC GlobalId'); button.title = 'Copy IFC GlobalId';
-  button.addEventListener('click', async () => { try { await navigator.clipboard.writeText(globalId); button.title = 'Copied'; button.setAttribute('aria-label', 'IFC GlobalId copied'); } catch { button.title = 'Copy unavailable'; button.setAttribute('aria-label', 'Copy unavailable'); } });
-  container.querySelector('.ifc-metadata span:last-child')?.append(button);
+  const target = container.querySelector('.ifc-metadata span:last-child');
+  if (target) { target.append(button); attachCopyField(button, globalId, 'IFC GlobalId'); }
 }
 function selectIfcContext(modelKey, ifcGlobalId) {
   state.selectionVersion += 1;
   state.showSelectedMapping = false;
   state.selectedIfc = modelKey && ifcGlobalId ? { modelKey, ifcGlobalId, version: state.selectionVersion } : null;
+  if (!state.selectedIfc) $('selected-element').textContent = 'Select an element or mapped item to focus it';
   setSideTab('assets-pane'); renderAssets();
 }
 function clearIfcContext() { selectIfcContext(null, null); }
@@ -201,14 +193,14 @@ function renderCollectionTree() {
     } else toggle.setAttribute('aria-hidden', 'true');
     const select = document.createElement('button'); select.type = 'button'; select.className = 'tree-node-label'; select.setAttribute('role', 'treeitem'); select.setAttribute('aria-level', String(depth + 1)); select.setAttribute('aria-selected', String(state.mappingNodeId === id)); if (branch) select.setAttribute('aria-expanded', String(state.expandedCollectionIds.has(id))); select.title = hierarchy.path(id).join(' › ');
     const label = document.createElement('span'); label.className = 'tree-node-text'; label.textContent = node.name;
-    const count = document.createElement('span'); count.className = 'tree-node-count'; count.textContent = `(${countFor(id)})`; count.setAttribute('aria-label', `${countFor(id)} confirmed mappings`);
+    const count = document.createElement('span'); count.className = 'tree-node-count'; count.textContent = `(${countFor(id)})`; count.setAttribute('aria-label', `${countFor(id)} active mappings`);
     select.append(label, count); select.addEventListener('click', () => { state.mappingNodeId = id; state.mappingPage = 0; $('mapping-tree-popover').hidden = true; trigger.setAttribute('aria-expanded', 'false'); renderCollectionTree(); renderMappings(); trigger.focus(); });
     row.append(toggle, select); tree.append(row);
     if (branch && state.expandedCollectionIds.has(id)) children.forEach(child => appendNode(child, depth + 1, new Set([...ancestors, id])));
   };
   hierarchy.roots.forEach(id => appendNode(id));
   const unclassified = countFor(UNCLASSIFIED_NODE_ID);
-  if (unclassified) { const row = document.createElement('div'); row.className = 'mapping-tree-node unclassified-node'; row.classList.toggle('is-selected', state.mappingNodeId === UNCLASSIFIED_NODE_ID); const spacer = document.createElement('span'); spacer.className = 'tree-chevron-spacer'; spacer.setAttribute('aria-hidden', 'true'); const select = document.createElement('button'); select.type = 'button'; select.className = 'tree-node-label'; select.setAttribute('role', 'treeitem'); select.setAttribute('aria-selected', String(state.mappingNodeId === UNCLASSIFIED_NODE_ID)); const label = document.createElement('span'); label.className = 'tree-node-text'; label.textContent = 'Unclassified'; const count = document.createElement('span'); count.className = 'tree-node-count'; count.textContent = `(${unclassified})`; count.setAttribute('aria-label', `${unclassified} confirmed mappings`); select.append(label, count); select.addEventListener('click', () => { state.mappingNodeId = UNCLASSIFIED_NODE_ID; state.mappingPage = 0; $('mapping-tree-popover').hidden = true; trigger.setAttribute('aria-expanded', 'false'); renderCollectionTree(); renderMappings(); trigger.focus(); }); row.append(spacer, select); tree.append(row); }
+  if (unclassified) { const row = document.createElement('div'); row.className = 'mapping-tree-node unclassified-node'; row.classList.toggle('is-selected', state.mappingNodeId === UNCLASSIFIED_NODE_ID); const spacer = document.createElement('span'); spacer.className = 'tree-chevron-spacer'; spacer.setAttribute('aria-hidden', 'true'); const select = document.createElement('button'); select.type = 'button'; select.className = 'tree-node-label'; select.setAttribute('role', 'treeitem'); select.setAttribute('aria-selected', String(state.mappingNodeId === UNCLASSIFIED_NODE_ID)); const label = document.createElement('span'); label.className = 'tree-node-text'; label.textContent = 'Unclassified'; const count = document.createElement('span'); count.className = 'tree-node-count'; count.textContent = `(${unclassified})`; count.setAttribute('aria-label', `${unclassified} active mappings`); select.append(label, count); select.addEventListener('click', () => { state.mappingNodeId = UNCLASSIFIED_NODE_ID; state.mappingPage = 0; $('mapping-tree-popover').hidden = true; trigger.setAttribute('aria-expanded', 'false'); renderCollectionTree(); renderMappings(); trigger.focus(); }); row.append(spacer, select); tree.append(row); }
   if (state.collectionError) {
     note.hidden = false;
     note.replaceChildren('Showing the last available hierarchy. ');
@@ -229,7 +221,7 @@ function renderMappingEmptyState(title, description) {
   empty.append(heading, detail); container.append(empty);
 }
 function setMappingPagerVisible(visible) { $('mapping-pager').hidden = !visible; }
-function renderMappingTotal() { $('mapping-count').textContent = state.mappingLoading && !state.mappingsAvailable ? '' : `${state.mappings.length} confirmed`; }
+function renderMappingTotal() { $('mapping-count').textContent = state.mappingLoading && !state.mappingsAvailable ? '' : `${state.mappings.length} active mappings`; }
 function renderLoadingCards(container, kind, message, count) {
   container.replaceChildren(); container.classList.remove('is-loading'); container.classList.add('soft-loading-list');
   const label = document.createElement('p'); label.className = 'soft-loading-message'; label.textContent = message; container.append(label);
@@ -267,7 +259,7 @@ function renderAssetGroup(container, assets) {
   for (const asset of assets) {
     const card = document.createElement('article'); card.className = 'asset-row';
     const open = document.createElement('button'); open.type = 'button'; open.className = 'asset-row-main'; open.title = 'Open Asset Mapping with this itemit asset selected';
-    const mapped = state.mappingsAvailable && mappingForAsset(asset); const shownAsset = mapped ? (verifiedItemitAsset(mapped) || { id: asset.id }) : asset; const mappingStatus = state.mappingsAvailable ? (mapped ? ['Confirmed', 'status-confirmed'] : ['Not mapped', 'status-unmapped']) : ['Unknown', 'status-unknown'];
+    const mapped = state.mappingsAvailable && mappingForAsset(asset); const shownAsset = mapped ? (verifiedItemitAsset(mapped) || { id: asset.id }) : asset; const mappingStatus = state.mappingsAvailable ? (mapped ? ['Mapped', 'status-confirmed'] : ['Not mapped', 'status-unmapped']) : ['Unknown', 'status-unknown'];
     open.innerHTML = `<span class="card-heading"><span class="card-label">itemit asset</span><strong>${escapeHtml(itemName(shownAsset))}</strong><em class="status-badge ${mappingStatus[1]}">${mappingStatus[0]}</em></span><span class="asset-field"><span>${escapeHtml(assetIdentifierLabel(shownAsset))}</span><code>${escapeHtml(assetIdentifier(shownAsset))}</code></span><span class="asset-field"><span>Location</span><b>${escapeHtml(shownAsset?.current_location || 'Not recorded')}</b></span>`;
     open.addEventListener('click', () => navigateToMapping(asset.id));
     card.append(open);
@@ -325,7 +317,7 @@ function renderMappings() {
   container.replaceChildren(); container.classList.remove('is-loading', 'soft-loading-list');
   if (!state.collectionError && hierarchy?.roots.length) note.hidden = true;
   if (!visible.length) {
-    renderMappingEmptyState(query ? 'No matching results' : 'No confirmed mappings', query ? 'Try a different search term.' : nodeId ? 'There are no confirmed mappings under this category.' : 'There are no confirmed mappings yet.');
+    renderMappingEmptyState(query ? 'No matching results' : 'No active mappings', query ? 'Try a different search term.' : nodeId ? 'There are no active mappings under this category.' : 'There are no active mappings yet.');
     setMappingPagerVisible(false);
   }
   for (const mapping of visible) {
@@ -336,7 +328,7 @@ function renderMappings() {
     const displayName = mappingDisplayName(mapping, asset, element);
     const card = document.createElement('article'); card.className = 'mapping-row';
     const open = document.createElement('button'); open.className = 'mapping-row-main'; open.type = 'button'; open.title = 'Locate this confirmed mapping in the 3D model';
-    open.innerHTML = `<span class="mapping-section mapping-summary"><span class="card-heading"><span class="card-label">Mapping display name</span><strong>${escapeHtml(displayName)}</strong><em class="status-badge status-confirmed">Confirmed</em></span></span><span class="mapping-section mapping-asset"><span class="card-label">Linked itemit asset</span><strong>${escapeHtml(itemName(asset))}</strong><span class="asset-field"><span>${escapeHtml(assetIdentifierLabel(asset || { id: mapping.itemit_item_id }))}</span><code>${escapeHtml(assetIdentifier(asset || { id: mapping.itemit_item_id }))}</code></span>${asset?.current_location ? `<span class="asset-field"><span>Location</span><b>${escapeHtml(asset.current_location)}</b></span>` : ''}</span><span class="mapping-section mapping-ifc"><span class="card-label">Linked IFC element</span><strong>${escapeHtml(ifcName || 'IFC name unavailable')}</strong><span class="ifc-type">${escapeHtml(ifcType)}</span><span class="ifc-metadata"><span><b>Model</b>${escapeHtml(modelName(mapping.model_key))}</span><span><b>GlobalId</b><code>${escapeHtml(mapping.ifc_global_id)}</code></span></span></span>`;
+    open.innerHTML = `<span class="mapping-section mapping-summary"><span class="card-heading"><span class="card-label">Mapping display name</span><strong>${escapeHtml(displayName)}</strong><em class="status-badge status-confirmed">Mapped</em></span></span><span class="mapping-section mapping-asset"><span class="card-label">Linked itemit asset</span><strong>${escapeHtml(itemName(asset))}</strong><span class="asset-field"><span>${escapeHtml(assetIdentifierLabel(asset || { id: mapping.itemit_item_id }))}</span><code>${escapeHtml(assetIdentifier(asset || { id: mapping.itemit_item_id }))}</code></span>${asset?.current_location ? `<span class="asset-field"><span>Location</span><b>${escapeHtml(asset.current_location)}</b></span>` : ''}</span><span class="mapping-section mapping-ifc"><span class="card-label">Linked IFC element</span><strong>${escapeHtml(ifcName || 'IFC name unavailable')}</strong><span class="ifc-type">${escapeHtml(ifcType)}</span><span class="ifc-metadata"><span><b>Model</b>${escapeHtml(modelName(mapping.model_key))}</span><span><b>GlobalId</b><code>${escapeHtml(mapping.ifc_global_id)}</code></span></span></span>`;
     const locate = document.createElement('button'); locate.className = 'locate-action'; locate.type = 'button'; locate.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="5"></circle><path d="M12 3v4M12 17v4M3 12h4M17 12h4"></path></svg><span>Locate in 3D</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6"></path></svg>`;
     const locateMapping = () => void focusMapping(mapping, asset);
     open.addEventListener('click', locateMapping); locate.addEventListener('click', locateMapping);
@@ -479,17 +471,28 @@ function loadMappingStatus({ invalidate = false } = {}) {
   return mappingTask;
 }
 let ifcMetadataVersion = 0;
+let ifcMetadataStale = false;
 async function loadIfcMetadata({ refresh = false } = {}) {
   const version = ++ifcMetadataVersion;
   try {
-    const { indexes } = await loadIfcIndexes(undefined, { forceRefresh: refresh });
+    const { manifest, indexes, revision } = await loadIfcIndexes(undefined, { forceRefresh: refresh });
     if (version !== ifcMetadataVersion) return;
+    catalog = catalogFromIndexes(manifest, indexes);
+    state.ifcRevision = revision;
+    const selected = $('model-select').value;
+    $('model-select').replaceChildren(...catalog.map(model => new Option(model.name, model.key)));
+    if (catalog.some(model => model.key === selected)) $('model-select').value = selected;
+    modelPicker.refresh();
     state.ifcElements = new Map([...indexes].map(([key, index]) => [
       key,
       new Map(index.elements.map(element => [element.identity.globalId, element]))
     ]));
-    if (refresh) { renderMappings(); renderAssetSelection(); }
+    if (ifcMetadataStale) { ifcMetadataStale = false; status('IFC inventory reloaded; fragment geometry is not verified.'); }
+    if (refresh) { renderMappings(); renderAssetSelection(); if (state.viewer && $('model-select').value) await switchModel($('model-select').value); }
   } catch (error) {
+    if (version !== ifcMetadataVersion) return;
+    if (!catalog.length) throw error;
+    { ifcMetadataStale = true; status('IFC inventory is out of date. Previously loaded 3D geometry remains available.'); }
     // Geometry resolution still works when the static index is unavailable;
     // only the IFC-type-specific error message is unavailable.
     console.warn('[FOBE mapping focus] IFC metadata unavailable', { error: error.message });
@@ -514,8 +517,16 @@ async function handleViewerSelection(model, localId) {
 }
 async function start() {
   initializeAssetInventoryPanel();
+  const viewerRefresh = createViewerRefresh({ loadInventory: () => loadIfcMetadata({ refresh: true }), loadMappings: () => loadMappingData() });
+  const refreshButton = $('refresh-view'); refreshButton.setAttribute('aria-label', 'Refresh view');
+  refreshButton.addEventListener('click', async () => { if (refreshButton.disabled) return; refreshButton.disabled = true; try { await viewerRefresh(); $('model-last-refreshed').textContent = `Last refreshed: ${new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' }).format(new Date())}`; } finally { refreshButton.disabled = false; } });
   const mappingNotice = document.createElement('p'); mappingNotice.id = 'mapping-load-notice'; mappingNotice.className = 'pane-help'; mappingNotice.setAttribute('role', 'status'); mappingNotice.hidden = true; $('mapping-list').before(mappingNotice);
-  window.addEventListener('storage', event => { if (event.key === MAPPING_INVALIDATION_KEY) void loadMappingStatus({ invalidate: true }); });
+  window.addEventListener('storage', event => {
+    if (event.key === MAPPING_INVALIDATION_KEY) void loadMappingStatus({ invalidate: true });
+    if (event.key === IFC_REFRESH_KEY) {
+      void loadIfcMetadata({ refresh: true });
+    }
+  });
   window.addEventListener('pageshow', event => { if (event.persisted) { void loadMappingData(); void loadIfcMetadata({ refresh: true }); } });
   void loadMappingData();
   catalog.forEach(model => $('model-select').add(new Option(model.name, model.key))); modelPicker.refresh();
