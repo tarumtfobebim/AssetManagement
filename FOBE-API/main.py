@@ -190,7 +190,10 @@ async def pin_ifc_revision(request, call_next):
             guard = SyncRunLock(IFC_INDEX_STORE.inventory.path.with_suffix('.lock'))
             try: await asyncio.to_thread(guard.__enter__)
             except SyncAlreadyRunning:
-                return JSONResponse(status_code=409, content={'detail': 'IFC synchronization is running; retry after it completes.'})
+                # This lock is deliberately shared with mapping writes.  Its
+                # owner cannot be identified safely, so do not mislabel a
+                # competing mapping request as IFC synchronization.
+                return JSONResponse(status_code=409, content={'detail': 'Another data update or mapping operation is in progress. Please try again shortly.'})
         revision = UNAVAILABLE_REVISION
         try: revision = await asyncio.to_thread(IFC_INDEX_STORE.active_revision)
         except IfcIndexError: pass
@@ -198,7 +201,7 @@ async def pin_ifc_revision(request, call_next):
             expected = request.headers.get('X-IFC-Revision')
             if revision is UNAVAILABLE_REVISION or not expected or expected != revision:
                 await asyncio.to_thread(guard.__exit__, None, None, None)
-                return JSONResponse(status_code=409, content={'detail': 'IFC inventory changed or is unavailable. Refresh before modifying mappings.'})
+                return JSONResponse(status_code=409, content={'detail': 'The model data changed. Refresh the page and review the mapping before saving.'})
     token = request_revision.set(revision)
     try: return await call_next(request)
     finally:
@@ -591,19 +594,19 @@ def mapping_error(error):
     if isinstance(error, MappingAssetAssigned):
         raise HTTPException(
             status_code=409,
-            detail="itemit_item_id is already mapped to another IFC element",
+            detail="This itemit asset is already mapped. Refresh the list and choose another asset.",
         ) from error
     if isinstance(error, MappingConfirmed):
         raise HTTPException(
             status_code=409,
-            detail="This IFC element is already mapped and confirmed.",
+            detail="This IFC element is already mapped. Refresh the list before trying again.",
         ) from error
     if isinstance(error, MappingNotFound):
-        raise HTTPException(status_code=404, detail="IFC mapping not found") from error
+        raise HTTPException(status_code=404, detail="The requested mapping is no longer available. Refresh and try again.") from error
     if isinstance(error, MappingAlreadyExists):
-        raise HTTPException(status_code=409, detail="A mapping already exists for this model_key and ifc_global_id") from error
+        raise HTTPException(status_code=409, detail="This IFC element is already mapped. Refresh the list before trying again.") from error
     if isinstance(error, MappingStoreUnavailable):
-        raise HTTPException(status_code=503, detail=str(error)) from error
+        raise HTTPException(status_code=503, detail="The mapping service is temporarily unavailable. Try again later.") from error
     raise error
 
 

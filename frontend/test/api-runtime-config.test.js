@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createApiClient, createRuntimeConfigResolver, FobeApiError, normalizeApiBaseUrl, runtimeConfigUrl, validateRuntimeConfig } from '../src/api.js';
+import { createApiClient, createRuntimeConfigResolver, FobeApiError, normalizeApiBaseUrl, runtimeConfigUrl, validateRuntimeConfig, userErrorMessage } from '../src/api.js';
 
 const validConfig = apiBaseUrl => ({ schemaVersion: 1, apiBaseUrl, updatedAt: '2026-11-16T12:00:00.000Z' });
 
@@ -58,6 +58,22 @@ test('successful mapping mutations notify other tabs, but failed mutations do no
   } finally { if (original === undefined) delete globalThis.localStorage; else globalThis.localStorage = original; }
 });
 
+test('mapping conflicts are translated without status codes or backend field names', async () => {
+  const client = createApiClient({ isDevelopment: true, fetchImpl: async () => new Response(JSON.stringify({ detail: 'This itemit asset is already mapped. Refresh the list and choose another asset.' }), { status: 409 }) });
+  await assert.rejects(() => client.createMapping({}), error => {
+    assert.equal(error.status, 409);
+    assert.equal(error.message, 'This itemit asset is already mapped. Refresh the list and choose another asset.');
+    assert.equal(error.message.includes('409'), false);
+    assert.equal(error.message.includes('itemit_item_id'), false);
+    return true;
+  });
+});
+
+test('unknown API failures use a safe generic fallback', () => {
+  assert.equal(userErrorMessage({ status: 500 }), 'Something went wrong. Refresh the page and try again.');
+  assert.equal(userErrorMessage({ status: 503 }), 'The mapping service is temporarily unavailable. Try again later.');
+});
+
 test('API connection failure refreshes runtime configuration and preserves endpoint paths', async () => {
   let configRead = 0; const requested = [];
   const resolver = createRuntimeConfigResolver({ fetchImpl: async url => {
@@ -77,7 +93,7 @@ test('API connection failure refreshes runtime configuration and preserves endpo
 test('production client does not silently use a stale build-time fallback when runtime config is unavailable', async () => {
   const resolver = createRuntimeConfigResolver({ fallbackBaseUrl: null, fetchImpl: async () => new Response('', { status: 404 }) });
   const client = createApiClient({ resolver, fetchImpl: async () => { throw new Error('must not call an old tunnel'); } });
-  await assert.rejects(() => client.getAssets(), /Unable to load the current public API configuration/);
+  await assert.rejects(() => client.getAssets(), /Can’t connect to the service/);
 });
 
 test('CSV download refreshes runtime config after a tunnel connection failure', async () => {

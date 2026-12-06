@@ -4,7 +4,7 @@ import { renderAdditionalProperties } from './additional-properties.js';
 import { matchesMappingState } from './mapping-selection.js';
 import './style.css';
 import './shared-components.css';
-import { createMapping, getRooms, getAsset, getAssets, getCollections, getMappingStatus, getMappings, updateDisplayName, refreshCapability, startRefresh, getRefreshStatus, verificationCapability, getPendingVerification, verifyMapping, resolutionCapability, unlinkMapping, getMappingManagement, establishBaseline, IFC_REFRESH_KEY } from './api.js';
+import { createMapping, getRooms, getAsset, getAssets, getCollections, getMappingStatus, getMappings, updateDisplayName, refreshCapability, startRefresh, getRefreshStatus, verificationCapability, getPendingVerification, verifyMapping, resolutionCapability, unlinkMapping, getMappingManagement, establishBaseline, IFC_REFRESH_KEY, displayError } from './api.js';
 import { configureRooms, configureRoomsUnavailable, effectiveRoom, roomLabel, roomCompatibility, roomFilterWarning, roomRecommended, locationFilterKey } from './room-resolution.js';
 import { runRefresh } from './refresh-workflow.js';
 import { setupChangeReview } from './change-review-ui.js';
@@ -341,14 +341,14 @@ function renderManagement() {
     if (!window.confirm('Establish a verified baseline using these current source properties?')) return;
     button.disabled = true;
     try { await establishBaseline({ model_key: info.model_key, ifc_global_id: info.ifc_global_id, source_revision: info.current_revision, expected_version: info.verification_version, expected_lifecycle: info.mapping_lifecycle_id }); await changeReview?.reload(); await loadManagement(info); message('Initial baseline established.', 'success'); }
-    catch (error) { message(error.message || 'Unable to establish baseline.', 'error'); await loadManagement(info); }
+    catch (error) { console.warn('Could not establish mapping baseline.', error); message(displayError(error, 'Couldn’t save this review. Refresh and try again.'), 'error'); await loadManagement(info); }
   }); root.append(button);
 }
 async function loadManagement(id) {
   const version = ++managementVersion; management = null; render();
   if (!id || !maintenanceAuthorized) return;
   try { const value = await getMappingManagement({ modelKey: id.model_key ?? id.modelKey, globalId: id.ifc_global_id ?? id.globalId }); if (version === managementVersion && identity(state.selectedIfc)?.modelKey === value.model_key && identity(state.selectedIfc)?.globalId === value.ifc_global_id) management = value; }
-  catch (error) { if (version === managementVersion) message(error.message || 'Mapping management is unavailable.', 'error'); }
+  catch (error) { if (version === managementVersion) { console.warn('Mapping management is unavailable.', error); message(displayError(error, 'Mapping details are unavailable. Refresh and try again.'), 'error'); } }
   if (version === managementVersion) render();
 }
 async function selectIfc(rawElement) {
@@ -376,7 +376,7 @@ async function selectIfc(rawElement) {
     const asset = state.assets.find(asset => asset.id === persisted.itemit_item_id) || await getAsset(persisted.itemit_item_id);
     if (requestVersion !== selectionVersion) return; state.selectedAsset = asset;
   }
-  catch (error) { if (requestVersion !== selectionVersion) return; if (error.status !== 404) { state.mappingsAvailable = false; message(error.message, 'error'); } }
+  catch (error) { if (requestVersion !== selectionVersion) return; if (error.status !== 404) { state.mappingsAvailable = false; console.warn('Could not load mapping status.', error); message(displayError(error, 'Mapping status is unavailable. Refresh and try again.'), 'error'); } }
   render();
   if (mappingFor(element)) void loadManagement(identity(element));
 }
@@ -386,7 +386,7 @@ async function selectAsset(summary) {
   try {
     const asset = await getAsset(summary.id); if (requestVersion !== selectionVersion) return; state.selectedAsset = asset;
     render();
-  } catch (error) { if (requestVersion === selectionVersion) { state.selectedAsset = null; render(); message(error.message, 'error'); } }
+  } catch (error) { if (requestVersion === selectionVersion) { state.selectedAsset = null; render(); console.warn('Could not load asset.', error); message(displayError(error, 'This asset is unavailable. Refresh the asset list and choose another asset.'), 'error'); } }
 }
 function activateBatchFallback(startIndex = 0) {
   const entries = [...state.batch.slice(startIndex), ...state.batch.slice(0, startIndex)];
@@ -434,17 +434,27 @@ async function confirmMappings() {
         await createMapping({ model_key: id.modelKey, ifc_global_id: id.globalId, itemit_item_id: entry.asset.id, mapping_status: 'CONFIRMED', mapping_method: 'MANUAL' });
       });
       submitted = result.submitted;
-      if (result.error) failures.push(`${submitted} mapping(s) confirmed; entry ${submitted + 1} failed: ${result.error.message}`);
+      if (result.error) {
+        const failed = entries[submitted];
+        const label = text(failed?.asset?.name) || text(failed?.element?.name) || 'Selected mapping';
+        const reason = displayError(result.error, 'The mapping could not be saved. Refresh and check the mapping status before trying again.');
+        failures.push(state.mode === 'single' ? reason : `${label}: ${reason}`);
+      }
       if (submitted) {
         try { state.mappings = await getMappings(); state.mappingsAvailable = true; }
-        catch (error) { state.mappingsAvailable = false; failures.push(error.message); }
+        catch (error) { state.mappingsAvailable = false; failures.push('Mappings were saved, but the list could not be refreshed. Refresh the page to check their status.'); console.warn('Could not reload mappings after confirmation.', error); }
       }
       const completed = new Set(entries.slice(0, submitted).map(entry => keyOf(entry.element)));
       if (state.mode === 'batch') { state.batch = state.batch.filter(entry => !completed.has(keyOf(entry.element))); if (completed.has(keyOf(state.selectedIfc))) activateBatchFallback(); }
       else if (submitted) { state.selectedIfc = null; state.selectedAsset = null; }
-      message(failures.length ? failures.join(' ') : `${submitted} mapping${submitted === 1 ? '' : 's'} confirmed and locked.`, failures.length ? 'error' : 'success');
+      if (state.mode === 'single') message(failures.length ? failures[0] : 'Mapping created successfully.', failures.length ? 'error' : 'success');
+      else {
+        const failedCount = result.error ? entries.length - submitted : 0;
+        const summary = `${submitted} mapping${submitted === 1 ? '' : 's'} saved${failedCount ? `; ${failedCount} could not be saved.` : '.'}`;
+        message(failures.length ? `${summary} ${failures.join(' ')}` : summary, failures.length ? 'error' : 'success');
+      }
     } catch (error) {
-      message(error.message || 'Unable to confirm mapping.', 'error');
+      console.warn('Mapping confirmation failed.', error); message(displayError(error, 'The mapping could not be saved. Refresh and check the mapping status before trying again.'), 'error');
     } finally {
       state.isSubmitting = false;
       render();
@@ -475,7 +485,7 @@ async function unmapSelectedMapping() {
       message('Mapping removed. Choose an itemit asset to create a new mapping.', 'success');
     } catch (error) {
       if (error.status === 409) { pendingUnmap = null; await loadManagement(identity(state.selectedIfc)); }
-      message(error.message || 'Unable to unmap this IFC element.', 'error');
+      console.warn('Unmapping failed.', error); message(displayError(error, 'The mapping could not be updated. Refresh and review it again.'), 'error');
     } finally {
       state.isUnmapping = false;
       render();
@@ -514,7 +524,7 @@ async function loadIfcData({ refresh = false, revision } = {}) {
     if ([...els.model.options].some(option => option.value === currentModel)) els.model.value = currentModel;
     els['index-state'].textContent = `${mappingModels.length} mapping models · Indexed ${formatIndexedAt(manifest.generatedAt)}`;
   } catch (error) {
-    state.ifcError = error; els['index-state'].textContent = state.ifcLoaded ? 'IFC inventory is stale' : 'IFC index unavailable'; message(error.message || 'Unable to load IFC elements.', 'error');
+    state.ifcError = error; els['index-state'].textContent = state.ifcLoaded ? 'IFC inventory is stale' : 'IFC index unavailable'; console.warn('Could not load IFC inventory.', error); message('Model data is unavailable. Refresh the page and try again.', 'error');
   } finally { state.ifcLoading = false; state.ifcRefreshing = false; updateInventoryStatus(); render(); }
 }
 async function refreshData({ announce = true } = {}) {
@@ -608,7 +618,7 @@ async function refreshWorkspace() {
   } catch (error) {
     changeReview?.setSourceWarning('Source refresh failed; detected changes may be incomplete.');
     if (completedJob) setSyncStatuses(completedJob);
-    message(error.message || 'Unable to refresh data.', 'error');
+    console.warn('Workspace refresh failed.', error); message(displayError(error, 'Unable to refresh data. Try again.'), 'error');
   } finally {
     try {
       if (showPending) await changeReview?.refreshCompleted(reviewNavigationVersion);
@@ -671,7 +681,7 @@ async function start() {
   render();
   return;
   try { const { manifest, indexes } = await loadIfcIndexes(); state.indexes = indexes; const mappingModels = manifest.models.filter(model => model.key !== 'building'); for (const model of mappingModels) els.model.add(new Option(model.name || model.key, model.key)); els['index-state'].textContent = `${mappingModels.length} mapping models · Indexed ${formatIndexedAt(manifest.generatedAt)}`; }
-  catch (error) { els['index-state'].textContent = 'IFC index required'; message(error.message, 'error'); return; }
+  catch (error) { els['index-state'].textContent = 'IFC index required'; console.warn('IFC index is unavailable.', error); message('Model data is unavailable. Refresh the page and try again.', 'error'); return; }
   await Promise.all([ifcRequest, inventoryRequest]);
   await preselectRequestedAsset();
   await preselectRequestedIfc();
@@ -695,5 +705,5 @@ els.confirm.addEventListener('click', confirmMappings);
 els.unmap.addEventListener('click', unmapSelectedMapping);
 document.getElementById('edit-display-name').addEventListener('click', () => { state.editingDisplayName = true; render(); document.getElementById('display-name-input').focus(); });
 document.getElementById('cancel-display-name').addEventListener('click', () => { state.editingDisplayName = false; render(); });
-document.getElementById('display-name-editor').addEventListener('submit', async event => { event.preventDefault(); const mapped = state.selectedIfc && mappingFor(state.selectedIfc); const input = document.getElementById('display-name-input'); const value = input.value; if (!mapped || !value.trim()) { message('Display name cannot be empty.', 'error'); return; } const save = document.getElementById('save-display-name'); if (save.disabled) return; save.disabled = true; save.textContent = 'Saving…'; try { const updated = await updateDisplayName({ model_key: mapped.model_key, ifc_global_id: mapped.ifc_global_id, display_name: value }); const index = state.mappings.findIndex(row => row.model_key === updated.model_key && row.ifc_global_id === updated.ifc_global_id); if (index >= 0) state.mappings[index] = updated; state.editingDisplayName = false; if (identity(state.selectedIfc)?.globalId === mapped.ifc_global_id && identity(state.selectedIfc)?.modelKey === mapped.model_key) await loadManagement(identity(state.selectedIfc)); message('Display name saved.', 'success'); } catch (error) { message(error.message, 'error'); } finally { save.disabled = false; save.textContent = 'Save'; render(); } });
+document.getElementById('display-name-editor').addEventListener('submit', async event => { event.preventDefault(); const mapped = state.selectedIfc && mappingFor(state.selectedIfc); const input = document.getElementById('display-name-input'); const value = input.value; if (!mapped || !value.trim()) { message('Display name cannot be empty.', 'error'); return; } const save = document.getElementById('save-display-name'); if (save.disabled) return; save.disabled = true; save.textContent = 'Saving…'; try { const updated = await updateDisplayName({ model_key: mapped.model_key, ifc_global_id: mapped.ifc_global_id, display_name: value }); const index = state.mappings.findIndex(row => row.model_key === updated.model_key && row.ifc_global_id === updated.ifc_global_id); if (index >= 0) state.mappings[index] = updated; state.editingDisplayName = false; if (identity(state.selectedIfc)?.globalId === mapped.ifc_global_id && identity(state.selectedIfc)?.modelKey === mapped.model_key) await loadManagement(identity(state.selectedIfc)); message('Display name saved.', 'success'); } catch (error) { console.warn('Display name update failed.', error); message(displayError(error, 'The display name could not be saved. Try again.'), 'error'); } finally { save.disabled = false; save.textContent = 'Save'; render(); } });
 startupPromise = start();
