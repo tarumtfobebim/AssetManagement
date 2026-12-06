@@ -82,7 +82,7 @@ def test_mapping_write_is_blocked_during_ifc_synchronization(tmp_path, monkeypat
     with SyncRunLock(sync.inventory.path.with_suffix('.lock')):
         result = TestClient(main.app).post('/mappings/verify', json={'model_key': 'Room', 'ifc_global_id': 'g', 'source_revision': 'a' * 64})
     assert result.status_code == 409
-    assert 'synchronization' in result.json()['detail']
+    assert result.json()['detail'] == 'Another data update or mapping operation is in progress. Please try again shortly.'
 
 
 def test_sqlite_mapping_writes_require_current_revision(tmp_path, monkeypatch):

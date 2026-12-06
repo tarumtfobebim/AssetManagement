@@ -246,7 +246,7 @@ def test_confirmed_mapping_is_created_once_and_remains_queryable(tmp_path, monke
     with pytest.raises(HTTPException) as duplicate:
         api.create_mapping(api.MappingCreate(**{**payload("item-b"), "notes": "Attempted replacement"}))
     assert duplicate.value.status_code == 409
-    assert duplicate.value.detail == "This IFC element is already mapped and confirmed."
+    assert duplicate.value.detail == "This IFC element is already mapped. Refresh the list before trying again."
     with pytest.raises(HTTPException) as invalid_item:
         api.create_mapping(api.MappingCreate(**payload("missing-item")))
     assert invalid_item.value.status_code == 422
@@ -259,7 +259,7 @@ def test_confirmed_mapping_is_created_once_and_remains_queryable(tmp_path, monke
     with pytest.raises(HTTPException) as update:
         api.update_mapping("foyer", "2aBcD3", api.MappingUpdate(itemit_item_id="item-b"))
     assert update.value.status_code == 409
-    assert update.value.detail == "This IFC element is already mapped and confirmed."
+    assert update.value.detail == "This IFC element is already mapped. Refresh the list before trying again."
 
     assert api.delete_mapping("foyer", "2aBcD3").status_code == 204
     with pytest.raises(HTTPException) as missing:
@@ -288,7 +288,7 @@ def test_same_model_itemit_assignment_is_rejected_and_released_by_unmapping(tmp_
     with pytest.raises(HTTPException) as assigned:
         api.create_mapping(api.MappingCreate(**{**payload("item-a"), "ifc_global_id": "other"}))
     assert assigned.value.status_code == 409
-    assert "already mapped to another" in assigned.value.detail
+    assert assigned.value.detail == "This itemit asset is already mapped. Refresh the list and choose another asset."
     api.delete_mapping("foyer", "2aBcD3")
     assert api.create_mapping(api.MappingCreate(**{**payload("item-a"), "ifc_global_id": "other"}))["is_mapped"] is True
 
@@ -373,7 +373,7 @@ def test_concurrent_creation_cannot_overwrite_confirmed_mapping(tmp_path, monkey
     assert len(successes) == 1
     assert len(conflicts) == 1
     assert conflicts[0].status_code == 409
-    assert conflicts[0].detail == "This IFC element is already mapped and confirmed."
+    assert conflicts[0].detail == "This IFC element is already mapped. Refresh the list before trying again."
     stored = api.get_mapping_status("foyer", "2aBcD3")
     assert stored["mapping_status"] == "CONFIRMED"
     assert stored["itemit_item_id"] == successes[0]["itemit_item_id"]

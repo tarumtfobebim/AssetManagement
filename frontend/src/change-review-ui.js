@@ -3,6 +3,7 @@ import { attachCopyField } from './copy-field.js';
 import { makeSearchableSelect } from './searchable-select.js';
 import { mappingDisplayName } from './mapping-presentation.js';
 import { roomCompatibility } from './room-resolution.js';
+import { displayError } from './api.js';
 
 export function setupChangeReview({ capability, load, verify, reloadSources, onRecords = () => {}, onReviewAvailability = () => {}, onManage = () => {} }) {
   const panel = document.querySelector('.review-panel');
@@ -180,7 +181,7 @@ export function setupChangeReview({ capability, load, verify, reloadSources, onR
           if (!error && access.can_read && rows.length === 0) { active = false; exitNotice.textContent = feedback; exitNotice.hidden = false; feedback = ''; }
         }
         if (result.status === 'stale') feedback = 'The source changed after this review opened. Review the updated values and confirm again.';
-      } catch (cause) { feedback = `Verification failed: ${cause.message}`; }
+      } catch (cause) { console.warn('Mapping verification failed.', cause); feedback = displayError(cause, 'Couldn’t save this review. Refresh and try again.'); }
       finally { busy = false; render(); }
     }); actions.append(submit); detail.append(actions);
     if (!access.can_verify) detail.append(node('p', 'Verification is not authorized for this session.'));
@@ -197,7 +198,7 @@ export function setupChangeReview({ capability, load, verify, reloadSources, onR
       access = nextAccess;
       if (!access.can_read) { countKnown = false; onReviewAvailability(false); error = 'Change review is disabled or not authorized.'; }
       else { if (!Array.isArray(result)) throw new Error('Invalid review response'); const allRows = [...new Map(result.map(row => [key(row), row])).values()]; warnings = allRows.filter(row => row.unavailable_sources?.length); rows = allRows; countKnown = true; if (selected && !rows.some(row => key(row) === selected)) selected = null; onRecords(allRows); }
-    } catch (cause) { if (version === loadVersion) { countKnown = false; onReviewAvailability(false); error = cause.status === 403 ? 'Change review is not authorized.' : `Unable to load pending reviews: ${cause.message}`; } }
+    } catch (cause) { if (version === loadVersion) { console.warn('Could not load pending mapping reviews.', cause); countKnown = false; onReviewAvailability(false); error = cause.status === 403 ? 'Change review is not authorized.' : 'Couldn’t load mapping reviews. Try again.'; } }
     finally { if (version === loadVersion) { loading = false; render(); } }
     })();
     currentLoad = request;

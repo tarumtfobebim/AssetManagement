@@ -5,7 +5,7 @@ import './shared-components.css';
 import * as THREE from 'three';
 import { createIfcViewer } from './viewer.js';
 import { setupModelPicker } from './model-picker.js';
-import { downloadMappedAssetsCsv, getAssets, getCollections, getMappings, getPendingVerification, MAPPING_INVALIDATION_KEY, IFC_REFRESH_KEY } from './api.js';
+import { downloadMappedAssetsCsv, getAssets, getCollections, getMappings, getPendingVerification, MAPPING_INVALIDATION_KEY, IFC_REFRESH_KEY, displayError } from './api.js';
 import { isNonGeometricIfcDefinition, loadIfcIndexes } from './ifc-index.js';
 import { mappingsForSelection } from './mapping-selection.js';
 import { assetHasKnownCollection, assetMatchesCollectionNode, createCollectionHierarchy } from './collection-hierarchy.js';
@@ -91,7 +91,7 @@ async function switchModel(key) {
     await state.viewer.fragments.core.update(true);
     if (version !== modelSwitchVersion) return null;
     if (!wasActive) await frameModel(model); if (version !== modelSwitchVersion) return null; $('active-model').textContent = entry.name; $('viewer-overlay').hidden = true; status(null); return model;
-  } catch (error) { if (version === modelSwitchVersion) { { for (const model of state.models.values()) model.object.visible = false; state.activeKey = null; clearIfcContext(); } $('viewer-overlay').textContent = `Unable to load ${entry.name}: ${error.message}`; status(`3D Viewer failed: ${error.message}`); } return null; }
+  } catch (error) { if (version === modelSwitchVersion) { console.warn('Model loading failed.', error); { for (const model of state.models.values()) model.object.visible = false; state.activeKey = null; clearIfcContext(); } $('viewer-overlay').textContent = 'The 3D model could not be loaded. Refresh the page and try again.'; status('The 3D model could not be loaded. Refresh the page and try again.'); } return null; }
 }
 function mappingForAsset(asset) { return state.mappings.find(mapping => mapping.itemit_item_id === asset.id); }
 function selectedIndexedElement() {
@@ -382,12 +382,12 @@ async function focusMapping(mapping, asset) {
   const trace = (event, detail = {}) => console.info('[FOBE mapping focus]', { event, modelKey: mapping.model_key, ifcGlobalId: mapping.ifc_global_id, ifcType, ...detail });
   trace('requested');
   if (!catalog.some(entry => entry.key === mapping.model_key)) {
-    status(`Incorrect model: this mapping refers to unknown model \"${mapping.model_key}\".`);
+    status('This mapped element cannot be shown because its model is unavailable.');
     return;
   }
   const model = await switchModel(mapping.model_key);
   if (!model || model.modelId !== mapping.model_key) {
-    status(`Incorrect model or model unavailable: \"${mapping.model_key}\" could not be loaded.`);
+    status('This mapped element cannot be shown because its model could not be loaded.');
     return;
   }
   let resolvedLocalId;
@@ -395,19 +395,19 @@ async function focusMapping(mapping, asset) {
     [resolvedLocalId] = await model.getLocalIdsByGuids([mapping.ifc_global_id]);
   } catch (error) {
     console.warn('[FOBE mapping focus]', { event: 'guid-lookup-failed', modelKey: mapping.model_key, ifcGlobalId: mapping.ifc_global_id, ifcType, error: error.message });
-    status(`IFC GlobalId lookup failed for \"${mapping.ifc_global_id}\" in model \"${mapping.model_key}\".`);
+    status('This mapped element cannot be found in the current 3D model.');
     return;
   }
   const localId = state.ids.get(mapping.model_key)?.get(mapping.ifc_global_id);
   const geometryAvailable = localId != null;
   trace('resolved', { resolvedLocalId: resolvedLocalId ?? null, geometryLocalId: localId ?? null, geometryAvailable });
   if (isNonGeometricIfcDefinition(indexedElement)) {
-    status(`Cannot locate \"${mapping.ifc_global_id}\": ${ifcType} is an IFC type definition and has no physical geometry.`);
+    status('This mapping has no visible 3D object.');
     trace('non-renderable-definition', { focusSuccess: false, highlightSuccess: false });
     return;
   }
   if (!geometryAvailable) {
-    status(`Geometry unavailable: \"${mapping.ifc_global_id}\" has no renderable geometry in model \"${mapping.model_key}\".`);
+    status('This mapping has no visible 3D object.');
     trace('geometry-unavailable', { focusSuccess: false, highlightSuccess: false });
     return;
   }
@@ -418,11 +418,11 @@ async function focusMapping(mapping, asset) {
     trace('highlighted', { highlightSuccess: true });
   } catch (error) {
     if (error.code === 'GEOMETRY_UNAVAILABLE') {
-      status(`Geometry unavailable: \"${mapping.ifc_global_id}\" has no renderable geometry in model \"${mapping.model_key}\".`);
+      status('This mapping has no visible 3D object.');
     } else if (error.code === 'CAMERA_FAILURE') {
-      status(`Camera control failure: unable to focus \"${mapping.ifc_global_id}\".`);
+      status('The mapped element was found, but could not be focused. Try again.');
     } else {
-      status(`Unable to focus the mapped IFC element: ${error.message}`);
+      status('The mapped element could not be shown. Try again.');
     }
     trace('locate-failed', { focusSuccess: false, highlightSuccess: false, error: error.message });
     return;
@@ -627,12 +627,12 @@ async function start() {
     button.disabled = true; button.setAttribute('aria-busy', 'true'); button.innerHTML = '<span class="export-spinner" aria-hidden="true"></span><span>Generating report...</span>'; exportNotice.hidden = true;
     try {
       const { blob, filename } = await downloadMappedAssetsCsv('complete', 'xlsx', true);
-      const signature = new Uint8Array(await blob.slice(0, 4).arrayBuffer()); if (signature[0] !== 0x50 || signature[1] !== 0x4b || signature[2] !== 3 || signature[3] !== 4) throw new Error(`The gateway returned an invalid Excel file (${blob.type || 'unknown content type'}). Check binary forwarding and reload the application.`);
+      const signature = new Uint8Array(await blob.slice(0, 4).arrayBuffer()); if (signature[0] !== 0x50 || signature[1] !== 0x4b || signature[2] !== 3 || signature[3] !== 4) throw new Error('INVALID_EXPORT_FILE');
       const url = URL.createObjectURL(blob); const link = document.createElement('a');
       const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kuala_Lumpur', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
       link.href = url; link.download = filename || `Complete_Asset_Register_${day}.xlsx`; document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 0);
       exportNotice.textContent = 'Excel report download started.'; exportNotice.classList.remove('is-error');
-    } catch (error) { exportNotice.textContent = error.message || 'Unable to export the Excel report.'; exportNotice.classList.add('is-error'); }
+    } catch (error) { console.warn('Excel export failed.', error); exportNotice.textContent = displayError(error, 'The Excel report could not be generated. Try again later.'); exportNotice.classList.add('is-error'); }
     finally { exportNotice.hidden = false; button.disabled = false; button.removeAttribute('aria-busy'); button.textContent = 'Export Excel Report'; }
   });
   try {
@@ -642,7 +642,7 @@ async function start() {
     renderCollectionTree(); renderAssetCollectionTree(); renderAssets(); renderMappings();
     await switchModel('building');
   } catch (error) {
-    status(error.message); $('viewer-overlay').textContent = `Viewer failed to start: ${error.message}`;
+    console.warn('Viewer startup failed.', error); status('The 3D viewer could not be started. Refresh the page and try again.'); $('viewer-overlay').textContent = 'The 3D viewer could not be started. Refresh the page and try again.';
   }
 }
 void start();

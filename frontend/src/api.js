@@ -1,5 +1,51 @@
 export class FobeApiError extends Error {
-  constructor(message, { status, cause } = {}) { super(message); this.name = 'FobeApiError'; this.status = status; this.cause = cause; }
+  constructor(message, { status, code, detail, cause, uncertain = false } = {}) { super(message); this.name = 'FobeApiError'; this.status = status; this.code = code; this.detail = detail; this.cause = cause; this.uncertain = uncertain; }
+}
+
+// Server details are useful for diagnostics but must never be presented as UI
+// text.  Keep this mapping deliberately small and safe for older API servers.
+const USER_MESSAGES = {
+  ASSET_ALREADY_MAPPED: 'This itemit asset is already mapped. Refresh the list and choose another asset.',
+  IFC_ALREADY_MAPPED: 'This IFC element is already mapped. Refresh the list before trying again.',
+  UPDATE_IN_PROGRESS: 'Another data update or mapping operation is in progress. Please try again shortly.',
+  IFC_REVISION_CHANGED: 'The model data changed. Refresh the page and review the mapping before saving.',
+  ASSET_UNAVAILABLE: 'This asset is no longer available. Refresh the asset list and choose another asset.',
+  ROOM_NOT_CONFIRMED: 'This asset cannot be confirmed for the selected model room. Choose an asset in the same room, or refresh the data.',
+  SOURCE_UNAVAILABLE: 'Current model or asset data is unavailable. Refresh all data, then try again.',
+  MAPPING_SERVICE_UNAVAILABLE: 'The mapping service is temporarily unavailable. Try again later.',
+  STALE_MAPPING: 'This mapping changed while you were reviewing it. Refresh and try again.',
+  DISPLAY_NAME_REQUIRED: 'Enter a display name before saving.',
+  VALIDATION_ERROR: 'Some information is missing or invalid. Review your selection and try again.',
+  NOT_FOUND: 'The requested information is no longer available. Refresh and try again.',
+  NETWORK_ERROR: 'Can’t connect to the service. Check your connection and try again.',
+  EXPORT_FAILED: 'The Excel report could not be generated. Try again later.',
+  UNKNOWN: 'Something went wrong. Refresh the page and try again.'
+};
+export function userErrorMessage({ status, code } = {}) {
+  if (code && USER_MESSAGES[code]) return USER_MESSAGES[code];
+  if (status === 409) return USER_MESSAGES.STALE_MAPPING;
+  if (status === 422 || status === 400) return USER_MESSAGES.VALIDATION_ERROR;
+  if (status === 404) return USER_MESSAGES.NOT_FOUND;
+  if (status === 503 || status === 502 || status === 504) return USER_MESSAGES.MAPPING_SERVICE_UNAVAILABLE;
+  return USER_MESSAGES.UNKNOWN;
+}
+function inferErrorCode(detail, status) {
+  const value = String(detail || '').toLowerCase();
+  if (value.includes('already mapped') && value.includes('asset')) return 'ASSET_ALREADY_MAPPED';
+  if (value.includes('already mapped') && value.includes('ifc')) return 'IFC_ALREADY_MAPPED';
+  if (value.includes('update or mapping operation is in progress')) return 'UPDATE_IN_PROGRESS';
+  if (value.includes('model data changed') || value.includes('refresh before modifying')) return 'IFC_REVISION_CHANGED';
+  if (value.includes('no longer available') && value.includes('asset')) return 'ASSET_UNAVAILABLE';
+  if (value.includes('room cannot be confirmed')) return 'ROOM_NOT_CONFIRMED';
+  if (value.includes('source') && value.includes('unavailable')) return 'SOURCE_UNAVAILABLE';
+  if (value.includes('mapping service')) return 'MAPPING_SERVICE_UNAVAILABLE';
+  if (value.includes('changed while') || value.includes('review again') || value.includes('concurrently')) return 'STALE_MAPPING';
+  if (value.includes('display name')) return 'DISPLAY_NAME_REQUIRED';
+  return status === 409 ? 'STALE_MAPPING' : undefined;
+}
+export function displayError(error, fallback = USER_MESSAGES.UNKNOWN) {
+  if (error instanceof FobeApiError) return error.message || fallback;
+  return fallback;
 }
 
 const viteEnv = import.meta.env || {};
@@ -50,7 +96,7 @@ export function createRuntimeConfigResolver({ isDevelopment = false, fallbackBas
     } catch (cause) {
       const fallback = normalizeApiBaseUrl(fallbackBaseUrl);
       if (fallback) return fallback;
-      throw new FobeApiError('Unable to load the current public API configuration. The Cloudflare tunnel may be offline or its update may still be propagating.', { cause });
+      throw new FobeApiError(USER_MESSAGES.NETWORK_ERROR, { code: 'NETWORK_ERROR', cause });
     }
   }
   return { resolve, clearCache: () => { cached = null; expiresAt = 0; } };
@@ -67,12 +113,12 @@ export function createApiClient({ resolver, isDevelopment = false, fallbackBaseU
     catch (cause) {
       if (!isDevelopment && method === 'GET') {
         try { baseUrl = await configResolver.resolve({ forceRefresh: true }); response = await fetchImpl(`${baseUrl}${path}`, options); }
-        catch (refreshCause) { throw new FobeApiError('Unable to reach the asset API gateway after refreshing its tunnel configuration. Check Cloudflare, Node-RED, and the backend connection.', { cause: refreshCause }); }
-      } else throw new FobeApiError('Unable to reach the asset API gateway. Check Node-RED and its backend connection.', { cause });
+        catch (refreshCause) { throw new FobeApiError(USER_MESSAGES.NETWORK_ERROR, { code: 'NETWORK_ERROR', cause: refreshCause, uncertain: method !== 'GET' }); }
+      } else throw new FobeApiError(USER_MESSAGES.NETWORK_ERROR, { code: 'NETWORK_ERROR', cause, uncertain: method !== 'GET' });
     }
     let data = null;
-    if (response.status !== 204) { try { data = await response.json(); } catch (cause) { throw new FobeApiError('FOBE-API returned invalid JSON.', { status: response.status, cause }); } }
-    if (!response.ok) throw new FobeApiError(`FOBE-API request failed (${response.status})${typeof data?.detail === 'string' ? `: ${data.detail}` : ''}`, { status: response.status });
+    if (response.status !== 204) { try { data = await response.json(); } catch (cause) { throw new FobeApiError(USER_MESSAGES.UNKNOWN, { status: response.status, code: 'UNKNOWN', cause, uncertain: method !== 'GET' }); } }
+    if (!response.ok) { const code = data?.code || inferErrorCode(data?.detail, response.status); throw new FobeApiError(userErrorMessage({ status: response.status, code }), { status: response.status, code, detail: data?.detail, uncertain: method !== 'GET' }); }
     if (method !== 'GET' && (path === '/mappings' || path.startsWith('/mappings/'))) {
       try { globalThis.localStorage?.setItem(MAPPING_INVALIDATION_KEY, `${Date.now()}-${Math.random()}`); } catch { /* Storage may be disabled. */ }
     }
@@ -91,11 +137,11 @@ export function createApiClient({ resolver, isDevelopment = false, fallbackBaseU
       let base = await configResolver.resolve(), response;
       try { response = await fetchImpl(`${base}${path}`, { headers: { Accept: 'application/octet-stream' } }); }
       catch (cause) {
-        if (isDevelopment) throw new FobeApiError('Unable to retrieve the model fragment.', { cause });
+        if (isDevelopment) throw new FobeApiError('The 3D model could not be loaded. Refresh the page and try again.', { code: 'SOURCE_UNAVAILABLE', cause });
         try { base = await configResolver.resolve({ forceRefresh: true }); response = await fetchImpl(`${base}${path}`, { headers: { Accept: 'application/octet-stream' } }); }
-        catch (retryCause) { throw new FobeApiError('Unable to retrieve the model fragment.', { cause: retryCause }); }
+        catch (retryCause) { throw new FobeApiError('The 3D model could not be loaded. Refresh the page and try again.', { code: 'SOURCE_UNAVAILABLE', cause: retryCause }); }
       }
-      if (!response.ok) throw new FobeApiError(`Model fragment unavailable (${response.status}).`, { status: response.status });
+      if (!response.ok) throw new FobeApiError('The 3D model could not be loaded. Refresh the page and try again.', { status: response.status, code: 'SOURCE_UNAVAILABLE' });
       return new Uint8Array(await response.arrayBuffer());
     },
     getCollections: () => request('/collections?active_only=true&limit=500'),
@@ -133,10 +179,10 @@ export function createApiClient({ resolver, isDevelopment = false, fallbackBaseU
       catch (cause) {
         if (!isDevelopment) {
           try { baseUrl = await configResolver.resolve({ forceRefresh: true }); response = await fetchImpl(`${baseUrl}${path}`, { cache: 'no-store', headers: { Accept: accept } }); }
-          catch (refreshCause) { throw new FobeApiError('Unable to reach the mapping CSV endpoint after refreshing its tunnel configuration. Check Cloudflare, Node-RED, and the backend connection.', { cause: refreshCause }); }
-        } else throw new FobeApiError('Unable to reach the asset API gateway. Check Node-RED and its backend connection.', { cause });
+          catch (refreshCause) { throw new FobeApiError(USER_MESSAGES.EXPORT_FAILED, { code: 'EXPORT_FAILED', cause: refreshCause }); }
+        } else throw new FobeApiError(USER_MESSAGES.EXPORT_FAILED, { code: 'EXPORT_FAILED', cause });
       }
-      if (!response.ok) { let detail = ''; try { detail = (await response.json())?.detail || ''; } catch { /* The gateway may return non-JSON. */ } throw new FobeApiError(`FOBE-API request failed (${response.status})${typeof detail === 'string' && detail ? `: ${detail}` : ''}`, { status: response.status }); }
+      if (!response.ok) { let data = null; try { data = await response.json(); } catch { /* The gateway may return non-JSON. */ } throw new FobeApiError(USER_MESSAGES.EXPORT_FAILED, { status: response.status, code: data?.code || 'EXPORT_FAILED', detail: data?.detail }); }
       const blob = await response.blob();
       if (!includeMetadata) return blob;
       const disposition = response.headers.get('content-disposition') || '';
